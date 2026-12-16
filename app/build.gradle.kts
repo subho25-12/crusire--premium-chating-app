@@ -12,8 +12,8 @@ android {
         applicationId = "com.crusire.app"
         minSdk = 24
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.2.0"
+        versionCode = 2
+        versionName = "1.3.0"
     }
 
     buildTypes {
@@ -40,10 +40,10 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
+    implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
-    val firebaseBom = platform("com.google.firebase:firebase-bom:35.3.0")
+    val firebaseBom = platform("com.google.firebase:firebase-bom:33.10.0")
     implementation(firebaseBom)
     implementation("com.google.firebase:firebase-auth")
     implementation("com.google.firebase:firebase-database")
