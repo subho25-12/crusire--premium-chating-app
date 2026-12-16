@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "com.crusire.app"
-    compileSdk = 37.2
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "com.crusire.app"
