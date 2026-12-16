@@ -16,6 +16,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseError
@@ -32,10 +33,15 @@ data class ChatMessage(
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val auth = FirebaseAuth.getInstance()
-        val db = FirebaseDatabase.getInstance(
-            "https://causeire-943c5-default-rtdb.asia-southeast1.firebasedatabase.app"
-        )
+
+        val initError: String? = try {
+            if (FirebaseApp.getApps(this).isEmpty()) {
+                FirebaseApp.initializeApp(this)
+            }
+            null
+        } catch (e: Exception) {
+            e.localizedMessage ?: "Firebase init failed"
+        }
 
         setContent {
             val darkScheme = darkColorScheme(
@@ -44,7 +50,30 @@ class MainActivity : ComponentActivity() {
                 surface = Color(0xFF151922)
             )
             MaterialTheme(colorScheme = darkScheme) {
+                if (initError != null) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.background)
+                            .padding(24.dp),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text("CRUSIRE Setup Notice", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(initError, color = Color(0xFFF87171), fontSize = 14.sp)
+                    }
+                    return@MaterialTheme
+                }
+
+                val auth = remember { FirebaseAuth.getInstance() }
+                val db = remember {
+                    FirebaseDatabase.getInstance(
+                        "https://causeire-943c5-default-rtdb.asia-southeast1.firebasedatabase.app"
+                    )
+                }
                 var currentUser by remember { mutableStateOf(auth.currentUser) }
+
                 if (currentUser == null) {
                     AuthScreen(
                         auth = auth,
@@ -53,7 +82,6 @@ class MainActivity : ComponentActivity() {
                     )
                 } else {
                     ChatScreen(
-                        auth = auth,
                         db = db,
                         userEmail = currentUser?.email ?: "member",
                         userUid = currentUser?.uid ?: "",
@@ -187,7 +215,6 @@ fun AuthScreen(
 
 @Composable
 fun ChatScreen(
-    auth: FirebaseAuth,
     db: FirebaseDatabase,
     userEmail: String,
     userUid: String,
