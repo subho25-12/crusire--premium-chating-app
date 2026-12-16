@@ -2,6 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
     <application
+        android:name=".CrusireApp"
         android:allowBackup="true"
         android:label="CRUSIRE"
         android:supportsRtl="true"
@@ -14,5 +15,8 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity
+            android:name=".CrashActivity"
+            android:exported="false" />
     </application>
 </manifest>
