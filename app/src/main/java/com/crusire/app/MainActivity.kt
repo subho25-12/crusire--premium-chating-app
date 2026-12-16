@@ -6,13 +6,42 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -29,46 +58,92 @@ import com.google.firebase.database.DatabaseError
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.ValueEventListener
 
-data class UserProfile(val uid: String = "", val email: String = "", val role: String = "user")
-data class ChatContact(val uid: String = "", val email: String = "", val lastMessage: String = "")
-data class DirectMessage(val id: String = "", val senderUid: String = "", val senderEmail: String = "", val text: String = "", val timestamp: Long = 0L)
+private const val DB_URL =
+    "https://causeire-943c5-default-rtdb.asia-southeast1.firebasedatabase.app"
 
-fun buildChatId(uid1: String, uid2: String): String = listOf(uid1, uid2).sorted().joinToString("_")
+data class UserProfile(
+    val uid: String = "",
+    val email: String = "",
+    val role: String = "user"
+)
+
+data class ChatContact(
+    val uid: String = "",
+    val email: String = "",
+    val lastMessage: String = ""
+)
+
+data class DirectMessage(
+    val id: String = "",
+    val senderUid: String = "",
+    val senderEmail: String = "",
+    val text: String = "",
+    val timestamp: Long = 0L
+)
+
+fun buildChatId(uid1: String, uid2: String): String {
+    return listOf(uid1, uid2).sorted().joinToString("_")
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
         val initError: String? = try {
             if (FirebaseApp.getApps(this).isEmpty()) {
                 val options = FirebaseOptions.fromResource(this) ?: FirebaseOptions.Builder()
                     .setProjectId("causeire-943c5")
                     .setApplicationId("1:700387414919:android:21f284052de4d27f67b922")
                     .setApiKey("AIzaSyDXm7Uibbkyr9JnNntqJ1NYtOwM7vtAxiI")
-                    .setDatabaseUrl("https://causeire-943c5-default-rtdb.asia-southeast1.firebasedatabase.app")
+                    .setDatabaseUrl(DB_URL)
                     .build()
                 FirebaseApp.initializeApp(this, options)
             }
             null
-        } catch (t: Throwable) { "${t::class.java.simpleName}: ${t.message}" }
+        } catch (t: Throwable) {
+            "${t::class.java.simpleName}: ${t.message}"
+        }
 
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme(primary = Color(0xFF8B5CF6), background = Color(0xFF0B0D12), surface = Color(0xFF151922))) {
+            val darkScheme = darkColorScheme(
+                primary = Color(0xFF8B5CF6),
+                background = Color(0xFF0B0D12),
+                surface = Color(0xFF151922)
+            )
+            MaterialTheme(colorScheme = darkScheme) {
                 if (initError != null) {
-                    Box(Modifier.fillMaxSize().background(Color(0xFF0B0D12)).padding(24.dp), contentAlignment = Alignment.Center) {
-                        Text(initError, color = Color(0xFFF87171))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0xFF0B0D12))
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(text = initError, color = Color(0xFFF87171))
                     }
                     return@MaterialTheme
                 }
+
                 val auth = remember { FirebaseAuth.getInstance() }
-                val db = remember { FirebaseDatabase.getInstance("https://causeire-943c5-default-rtdb.asia-southeast1.firebasedatabase.app") }
+                val db = remember { FirebaseDatabase.getInstance(DB_URL) }
                 var currentUser by remember { mutableStateOf(auth.currentUser) }
+
                 if (currentUser == null) {
-                    AuthScreen(auth, db) { currentUser = auth.currentUser }
+                    AuthScreen(
+                        auth = auth,
+                        db = db,
+                        onAuthSuccess = { currentUser = auth.currentUser }
+                    )
                 } else {
-                    CrusireHomeApp(db, currentUser?.uid ?: "", currentUser?.email ?: "user") {
-                        auth.signOut()
-                        currentUser = null
-                    }
+                    CrusireHomeApp(
+                        db = db,
+                        currentUid = currentUser?.uid ?: "",
+                        currentEmail = currentUser?.email ?: "user",
+                        onSignOut = {
+                            auth.signOut()
+                            currentUser = null
+                        }
+                    )
                 }
             }
         }
@@ -76,137 +151,336 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun AuthScreen(auth: FirebaseAuth, db: FirebaseDatabase, onAuthSuccess: () -> Unit) {
+fun AuthScreen(
+    auth: FirebaseAuth,
+    db: FirebaseDatabase,
+    onAuthSuccess: () -> Unit
+) {
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var statusText by remember { mutableStateOf("") }
     var isLoading by remember { mutableStateOf(false) }
 
-    fun syncUser(uid: String, raw: String) {
-        val clean = raw.trim()
-        val ref = db.reference.child("users").child(uid)
-        ref.child("uid").setValue(uid)
-        ref.child("email").setValue(clean)
-        ref.child("searchEmail").setValue(clean.lowercase())
-        ref.child("role").get().addOnSuccessListener { if (!it.exists()) ref.child("role").setValue("user") }
+    fun syncUserRecord(uid: String, rawEmail: String) {
+        val clean = rawEmail.trim()
+        val userRef = db.reference.child("users").child(uid)
+        userRef.child("uid").setValue(uid)
+        userRef.child("email").setValue(clean)
+        userRef.child("searchEmail").setValue(clean.lowercase())
+        userRef.child("role").get().addOnSuccessListener { snap ->
+            if (!snap.exists()) {
+                userRef.child("role").setValue("user")
+            }
+        }
     }
 
-    Column(Modifier.fillMaxSize().background(Color(0xFF0B0D12)).padding(24.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-        Text("CRUSIRE", color = Color(0xFF8B5CF6), fontSize = 32.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(6.dp))
-        Text("Sign in or create your account", color = Color(0xFF9CA3AF), fontSize = 14.sp)
-        Spacer(Modifier.height(24.dp))
-        OutlinedTextField(value = email, onValueChange = { email = it }, label = { Text("Email") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-        Spacer(Modifier.height(12.dp))
-        OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Password (6+ chars)") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
-        Spacer(Modifier.height(20.dp))
-        Button(onClick = {
-            if (email.isBlank() || password.length < 6) { statusText = "Enter valid email and 6+ char password."; return@Button }
-            isLoading = true; statusText = ""
-            auth.signInWithEmailAndPassword(email.trim(), password)
-                .addOnSuccessListener { res -> res.user?.uid?.let { syncUser(it, email) }; isLoading = false; onAuthSuccess() }
-                .addOnFailureListener { isLoading = false; statusText = it.localizedMessage ?: "Sign in failed" }
-        }, enabled = !isLoading, modifier = Modifier.fillMaxWidth()) { Text("Sign In") }
-        Spacer(Modifier.height(10.dp))
-        OutlinedButton(onClick = {
-            if (email.isBlank() || password.length < 6) { statusText = "Enter valid email and 6+ char password."; return@OutlinedButton }
-            isLoading = true; statusText = ""
-            auth.createUserWithEmailAndPassword(email.trim(), password)
-                .addOnSuccessListener { res -> res.user?.uid?.let { syncUser(it, email) }; isLoading = false; onAuthSuccess() }
-                .addOnFailureListener { isLoading = false; statusText = it.localizedMessage ?: "Sign up failed" }
-        }, enabled = !isLoading, modifier = Modifier.fillMaxWidth()) { Text("Create Account") }
-        if (statusText.isNotEmpty()) { Spacer(Modifier.height(14.dp)); Text(statusText, color = Color(0xFFF87171), fontSize = 13.sp) }
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF0B0D12))
+            .padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = "CRUSIRE",
+            color = Color(0xFF8B5CF6),
+            fontSize = 32.sp,
+            fontWeight = FontWeight.Bold
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = "Sign in or create your account",
+            color = Color(0xFF9CA3AF),
+            fontSize = 14.sp
+        )
+        Spacer(modifier = Modifier.height(24.dp))
+
+        OutlinedTextField(
+            value = email,
+            onValueChange = { email = it },
+            label = { Text("Email") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+
+        OutlinedTextField(
+            value = password,
+            onValueChange = { password = it },
+            label = { Text("Password (6+ chars)") },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(modifier = Modifier.height(20.dp))
+
+        Button(
+            onClick = {
+                if (email.isBlank() || password.length < 6) {
+                    statusText = "Enter a valid email and 6+ character password."
+                    return@Button
+                }
+                isLoading = true
+                statusText = ""
+                auth.signInWithEmailAndPassword(email.trim(), password)
+                    .addOnSuccessListener { res ->
+                        val uid = res.user?.uid
+                        if (uid != null) syncUserRecord(uid, email)
+                        isLoading = false
+                        onAuthSuccess()
+                    }
+                    .addOnFailureListener {
+                        isLoading = false
+                        statusText = it.localizedMessage ?: "Sign in failed"
+                    }
+            },
+            enabled = !isLoading,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Sign In")
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        OutlinedButton(
+            onClick = {
+                if (email.isBlank() || password.length < 6) {
+                    statusText = "Enter a valid email and 6+ character password."
+                    return@OutlinedButton
+                }
+                isLoading = true
+                statusText = ""
+                auth.createUserWithEmailAndPassword(email.trim(), password)
+                    .addOnSuccessListener { res ->
+                        val uid = res.user?.uid
+                        if (uid != null) syncUserRecord(uid, email)
+                        isLoading = false
+                        onAuthSuccess()
+                    }
+                    .addOnFailureListener {
+                        isLoading = false
+                        statusText = it.localizedMessage ?: "Sign up failed"
+                    }
+            },
+            enabled = !isLoading,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Create Account")
+        }
+
+        if (statusText.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(14.dp))
+            Text(text = statusText, color = Color(0xFFF87171), fontSize = 13.sp)
+        }
     }
 }
 
 @Composable
-fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: String, onSignOut: () -> Unit) {
+fun CrusireHomeApp(
+    db: FirebaseDatabase,
+    currentUid: String,
+    currentEmail: String,
+    onSignOut: () -> Unit
+) {
     var myRole by remember { mutableStateOf("user") }
     var activeChat by remember { mutableStateOf<ChatContact?>(null) }
     var showAddDialog by remember { mutableStateOf(false) }
-    var searchQuery by remember { mutableStateOf("") }
+    var contactSearchQuery by remember { mutableStateOf("") }
     val contacts = remember { mutableStateListOf<ChatContact>() }
 
     LaunchedEffect(currentUid) {
+        if (currentUid.isBlank()) return@LaunchedEffect
         val clean = currentEmail.trim()
-        val ref = db.reference.child("users").child(currentUid)
-        ref.child("uid").setValue(currentUid)
-        ref.child("email").setValue(clean)
-        ref.child("searchEmail").setValue(clean.lowercase())
+        val userRef = db.reference.child("users").child(currentUid)
+        userRef.child("uid").setValue(currentUid)
+        userRef.child("email").setValue(clean)
+        userRef.child("searchEmail").setValue(clean.lowercase())
     }
 
     DisposableEffect(currentUid) {
+        if (currentUid.isBlank()) return@DisposableEffect onDispose {}
+
         val roleRef = db.reference.child("users").child(currentUid).child("role")
         val roleListener = object : ValueEventListener {
-            override fun onDataChange(s: DataSnapshot) { s.getValue(String::class.java)?.let { if (it.isNotBlank()) myRole = it } }
-            override fun onCancelled(e: DatabaseError) {}
+            override fun onDataChange(snapshot: DataSnapshot) {
+                snapshot.getValue(String::class.java)?.let {
+                    if (it.isNotBlank()) myRole = it
+                }
+            }
+            override fun onCancelled(error: DatabaseError) {}
         }
         roleRef.addValueEventListener(roleListener)
 
         val chatsRef = db.reference.child("user_chats").child(currentUid)
         val chatsListener = object : ValueEventListener {
-            override fun onDataChange(s: DataSnapshot) {
-                val list = mutableListOf<ChatContact>()
-                for (c in s.children) {
-                    val uid = c.key ?: continue
-                    val em = c.child("email").getValue(String::class.java) ?: "Unknown"
-                    val last = c.child("lastMessage").getValue(String::class.java) ?: "Tap to chat"
-                    list.add(ChatContact(uid, em, last))
+            override fun onDataChange(snapshot: DataSnapshot) {
+                val loaded = mutableListOf<ChatContact>()
+                for (child in snapshot.children) {
+                    val uid = child.key ?: continue
+                    val email = child.child("email").getValue(String::class.java) ?: "Unknown"
+                    val lastMsg = child.child("lastMessage").getValue(String::class.java)
+                        ?: "Tap to start chatting"
+                    loaded.add(ChatContact(uid = uid, email = email, lastMessage = lastMsg))
                 }
-                contacts.clear(); contacts.addAll(list)
+                contacts.clear()
+                contacts.addAll(loaded)
             }
-            override fun onCancelled(e: DatabaseError) {}
+            override fun onCancelled(error: DatabaseError) {}
         }
         chatsRef.addValueEventListener(chatsListener)
-        onDispose { roleRef.removeEventListener(roleListener); chatsRef.removeEventListener(chatsListener) }
+
+        onDispose {
+            roleRef.removeEventListener(roleListener)
+            chatsRef.removeEventListener(chatsListener)
+        }
     }
 
-    val opened = activeChat
-    if (opened != null) {
+    val openedContact = activeChat
+    if (openedContact != null) {
         BackHandler { activeChat = null }
-        DirectChatScreen(db, currentUid, currentEmail, opened) { activeChat = null }
+        DirectChatScreen(
+            db = db,
+            currentUid = currentUid,
+            currentEmail = currentEmail,
+            otherUser = openedContact,
+            onBack = { activeChat = null }
+        )
         return
     }
 
-    val filtered = remember(contacts.size, searchQuery) {
-        val q = searchQuery.trim().lowercase()
+    val filteredContacts = remember(contacts.size, contactSearchQuery) {
+        val q = contactSearchQuery.trim().lowercase()
         if (q.isEmpty()) contacts.toList()
-        else contacts.filter { it.email.lowercase().contains(q) || it.lastMessage.lowercase().contains(q) }
+        else contacts.filter {
+            it.email.lowercase().contains(q) || it.lastMessage.lowercase().contains(q)
+        }
     }
 
-    Column(Modifier.fillMaxSize().background(Color(0xFF0B0D12))) {
-        Row(Modifier.fillMaxWidth().background(Color(0xFF151922)).padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-            Column(Modifier.weight(1f)) {
-                Text("CRUSIRE", color = Color(0xFF8B5CF6), fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                Text("$currentEmail • $myRole", color = Color(0xFF9CA3AF), fontSize = 12.sp)
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF0B0D12))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color(0xFF151922))
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "CRUSIRE",
+                    color = Color(0xFF8B5CF6),
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "$currentEmail • $myRole",
+                    color = Color(0xFF9CA3AF),
+                    fontSize = 12.sp
+                )
             }
-            Button(onClick = { showAddDialog = true }, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) { Text("+ Add", fontSize = 13.sp) }
-            Spacer(Modifier.width(6.dp))
-            TextButton(onClick = onSignOut) { Text("Sign out", color = Color(0xFFA78BFA), fontSize = 13.sp) }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Button(
+                    onClick = { showAddDialog = true },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text("+ Add", fontSize = 13.sp)
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                TextButton(onClick = onSignOut) {
+                    Text("Sign out", color = Color(0xFFA78BFA), fontSize = 13.sp)
+                }
+            }
         }
 
-        OutlinedTextField(value = searchQuery, onValueChange = { searchQuery = it }, placeholder = { Text("Search people or chats...") }, singleLine = true, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp))
+        OutlinedTextField(
+            value = contactSearchQuery,
+            onValueChange = { contactSearchQuery = it },
+            placeholder = { Text("Search people or chats...") },
+            singleLine = true,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp)
+        )
 
-        if (filtered.isEmpty()) {
-            Column(Modifier.fillMaxSize().padding(32.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(if (contacts.isEmpty()) "No people added yet" else "No matching chats", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.height(6.dp))
-                Text("Tap + Add to search by email and start a private chat.", color = Color(0xFF9CA3AF), fontSize = 13.sp)
-                Spacer(Modifier.height(16.dp))
-                Button(onClick = { showAddDialog = true }) { Text("+ Add People") }
+        if (filteredContacts.isEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(32.dp),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    text = if (contacts.isEmpty()) "No people added yet" else "No matching chats",
+                    color = Color.White,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Tap + Add to find someone by email and start a private chat.",
+                    color = Color(0xFF9CA3AF),
+                    fontSize = 13.sp
+                )
+                Spacer(modifier = Modifier.height(16.dp))
+                Button(onClick = { showAddDialog = true }) {
+                    Text("+ Add People")
+                }
             }
         } else {
-            LazyColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(filtered, key = { it.uid }) { contact ->
-                    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF151922)), shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth().clickable { activeChat = contact }) {
-                        Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Box(Modifier.size(42.dp).clip(CircleShape).background(Color(0xFF8B5CF6)), contentAlignment = Alignment.Center) {
-                                Text(contact.email.firstOrNull()?.uppercase() ?: "?", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(filteredContacts, key = { it.uid }) { contact ->
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF151922)),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { activeChat = contact }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(42.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF8B5CF6)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = contact.email.firstOrNull()?.uppercase() ?: "?",
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 16.sp
+                                )
                             }
-                            Spacer(Modifier.width(12.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(contact.email, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                                Text(contact.lastMessage, color = Color(0xFF9CA3AF), fontSize = 12.sp, maxLines = 1)
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = contact.email,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 15.sp
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = contact.lastMessage,
+                                    color = Color(0xFF9CA3AF),
+                                    fontSize = 12.sp,
+                                    maxLines = 1
+                                )
                             }
                         }
                     }
@@ -216,127 +490,44 @@ fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: Strin
     }
 
     if (showAddDialog) {
-        AddPersonDialog(db, currentUid, currentEmail, { showAddDialog = false }) { contact ->
-            showAddDialog = false; activeChat = contact
-        }
+        AddPersonDialog(
+            db = db,
+            currentUid = currentUid,
+            currentEmail = currentEmail,
+            onDismiss = { showAddDialog = false },
+            onPersonSelected = { contact ->
+                showAddDialog = false
+                activeChat = contact
+            }
+        )
     }
 }
 
 @Composable
-fun AddPersonDialog(db: FirebaseDatabase, currentUid: String, currentEmail: String, onDismiss: () -> Unit, onPersonSelected: (ChatContact) -> Unit) {
-    var query by remember { mutableStateOf("") }
-    var searching by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf("Type an email to search registered users.") }
+fun AddPersonDialog(
+    db: FirebaseDatabase,
+    currentUid: String,
+    currentEmail: String,
+    onDismiss: () -> Unit,
+    onPersonSelected: (ChatContact) -> Unit
+) {
+    var searchEmail by remember { mutableStateOf("") }
+    var isSearching by remember { mutableStateOf(false) }
+    var infoMessage by remember { mutableStateOf("Type an email to search registered CRUSIRE users.") }
     val results = remember { mutableStateListOf<UserProfile>() }
 
-    fun searchUsers(raw: String) {
-        val q = raw.trim().lowercase()
-        if (q.isEmpty()) { results.clear(); status = "Type an email to search registered users."; return }
-        searching = true
-        db.reference.child("users").orderByChild("searchEmail").startAt(q).endAt(q + "\uf8ff").limitToFirst(20).get()
-            .addOnSuccessListener { snap ->
-                searching = false; results.clear()
-                for (c in snap.children) {
-                    val uid = c.key ?: continue
-                    if (uid == currentUid) continue
-                    val em = c.child("email").getValue(String::class.java) ?: continue
-                    val rl = c.child("role").getValue(String::class.java) ?: "user"
-                    results.add(UserProfile(uid, em, rl))
-                }
-                status = if (results.isEmpty()) "No user found for \"$q\"." else ""
-            }
-            .addOnFailureListener { searching = false; status = it.localizedMessage ?: "Search failed" }
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = Color(0xFF151922),
-        title = { Text("Add People to Chat", color = Color.White, fontWeight = FontWeight.Bold) },
-        text = {
-            Column(Modifier.fillMaxWidth()) {
-                OutlinedTextField(value = query, onValueChange = { query = it; searchUsers(it) }, placeholder = { Text("Search by email...") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                Spacer(Modifier.height(10.dp))
-                if (searching) Text("Searching...", color = Color(0xFFA78BFA), fontSize = 13.sp)
-                else if (status.isNotEmpty()) Text(status, color = Color(0xFF9CA3AF), fontSize = 13.sp)
-                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 220.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(results, key = { it.uid }) { user ->
-                        Row(Modifier.fillMaxWidth().background(Color(0xFF0B0D12), RoundedCornerShape(10.dp)).padding(10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                            Column(Modifier.weight(1f)) {
-                                Text(user.email, color = Color.White, fontSize = 13.sp)
-                                Text(user.role, color = Color(0xFFA78BFA), fontSize = 11.sp)
-                            }
-                            Button(onClick = {
-                                db.reference.child("user_chats").child(currentUid).child(user.uid).setValue(mapOf("email" to user.email, "lastMessage" to "Connected on CRUSIRE"))
-                                db.reference.child("user_chats").child(user.uid).child(currentUid).setValue(mapOf("email" to currentEmail, "lastMessage" to "Connected on CRUSIRE"))
-                                onPersonSelected(ChatContact(user.uid, user.email, "Connected on CRUSIRE"))
-                            }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) { Text("Chat", fontSize = 12.sp) }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Close", color = Color(0xFFA78BFA)) } }
-    )
-}
-
-@Composable
-fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: String, otherUser: ChatContact, onBack: () -> Unit) {
-    val chatId = remember(currentUid, otherUser.uid) { buildChatId(currentUid, otherUser.uid) }
-    var draft by remember { mutableStateOf("") }
-    var showSearch by remember { mutableStateOf(false) }
-    var msgQuery by remember { mutableStateOf("") }
-    val messages = remember { mutableStateListOf<DirectMessage>() }
-
-    DisposableEffect(chatId) {
-        val ref = db.reference.child("direct_messages").child(chatId).limitToLast(100)
-        val listener = object : ValueEventListener {
-            override fun onDataChange(s: DataSnapshot) {
-                val list = mutableListOf<DirectMessage>()
-                for (c in s.children) {
-                    val id = c.key ?: ""
-                    val sUid = c.child("senderUid").getValue(String::class.java) ?: ""
-                    val sEm = c.child("senderEmail").getValue(String::class.java) ?: ""
-                    val tx = c.child("text").getValue(String::class.java) ?: ""
-                    val ts = c.child("timestamp").getValue(Long::class.java) ?: 0L
-                    if (tx.isNotBlank()) list.add(DirectMessage(id, sUid, sEm, tx, ts))
-                }
-                messages.clear(); messages.addAll(list)
-            }
-            override fun onCancelled(e: DatabaseError) {}
+    fun runSearch(queryRaw: String) {
+        val q = queryRaw.trim().lowercase()
+        if (q.isEmpty()) {
+            results.clear()
+            infoMessage = "Type an email to search registered CRUSIRE users."
+            return
         }
-        ref.addValueEventListener(listener)
-        onDispose { ref.removeEventListener(listener) }
-    }
-
-    val visible = remember(messages.size, msgQuery, showSearch) {
-        val q = if (showSearch) msgQuery.trim().lowercase() else ""
-        if (q.isEmpty()) messages.toList() else messages.filter { it.text.lowercase().contains(q) }
-    }
-
-    Column(Modifier.fillMaxSize().background(Color(0xFF0B0D12))) {
-        Row(Modifier.fillMaxWidth().background(Color(0xFF151922)).padding(horizontal = 12.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                TextButton(onClick = onBack) { Text("← Back", color = Color(0xFF8B5CF6), fontWeight = FontWeight.Bold) }
-                Text(otherUser.email, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-            }
-            TextButton(onClick = { showSearch = !showSearch; if (!showSearch) msgQuery = "" }) {
-                Text(if (showSearch) "Done" else "Search", color = Color(0xFFA78BFA), fontSize = 13.sp)
-            }
-        }
-
-        if (showSearch) {
-            OutlinedTextField(value = msgQuery, onValueChange = { msgQuery = it }, placeholder = { Text("Search in chat...") }, singleLine = true, modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp))
-        }
-
-        LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(visible, key = { it.id }) { msg ->
-                val mine = msg.senderUid == currentUid
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = if (mine) Arrangement.End else Arrangement.Start) {
-                    Card(colors = CardDefaults.cardColors(containerColor = if (mine) Color(0xFF8B5CF6) else Color(0xFF151922)), shape = RoundedCornerShape(14.dp), modifier = Modifier.widthIn(max = 280.dp)) {
-                        Column(Modifier.padding(12.dp)) { Text(msg.text, color = Color.White, fontSize = 15.sp) }
-                    }
-                }
-            }
-        }
-
-        Row(Modifier.fillMaxWidth().background(Color(0xFF151922)).paddi
+        isSearching = true
+        db.reference.child("users")
+            .orderByChild("searchEmail")
+            .startAt(q)
+            .endAt(q + "\uf8ff")
+            .limitToFirst(20)
+            .get()
+            .addOnSuccessListen
