@@ -31,9 +31,13 @@ import com.google.firebase.database.ValueEventListener
 
 private const val DB_URL = "https://causeire-943c5-default-rtdb.asia-southeast1.firebasedatabase.app"
 
+// Words that will trigger a rule violation alert for the Admin
+private val BANNED_WORDS = listOf("spam", "scam", "hack", "abuse")
+
 data class UserProfile(val uid: String = "", val email: String = "", val role: String = "user")
 data class ChatContact(val uid: String = "", val email: String = "", val lastMessage: String = "")
 data class DirectMessage(val id: String = "", val senderUid: String = "", val senderEmail: String = "", val text: String = "", val timestamp: Long = 0L)
+data class RuleViolation(val id: String = "", val actorEmail: String = "", val reason: String = "", val detail: String = "", val timestamp: Long = 0L)
 
 fun buildChatId(uid1: String, uid2: String): String = listOf(uid1, uid2).sorted().joinToString("_")
 
@@ -121,10 +125,12 @@ fun AuthScreen(auth: FirebaseAuth, db: FirebaseDatabase, onAuthSuccess: () -> Un
     }
 }
 
+
 @Composable
 fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: String, onSignOut: () -> Unit) {
     var myRole by remember { mutableStateOf("user") }
     var activeChat by remember { mutableStateOf<ChatContact?>(null) }
+    var showAdminScreen by remember { mutableStateOf(false) }
     var showAddDialog by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     val contacts = remember { mutableStateListOf<ChatContact>() }
@@ -165,6 +171,13 @@ fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: Strin
         onDispose { roleRef.removeEventListener(roleListener); chatsRef.removeEventListener(chatsListener) }
     }
 
+    // Show Admin Screen ONLY if role is "admin"
+    if (showAdminScreen && myRole == "admin") {
+        BackHandler { showAdminScreen = false }
+        AdminScreen(db = db, onBack = { showAdminScreen = false })
+        return
+    }
+
     val opened = activeChat
     if (opened != null) {
         BackHandler { activeChat = null }
@@ -179,14 +192,23 @@ fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: Strin
     }
 
     Column(Modifier.fillMaxSize().background(Color(0xFF0B0D12))) {
-        Row(Modifier.fillMaxWidth().background(Color(0xFF151922)).padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+        Row(Modifier.fillMaxWidth().background(Color(0xFF151922)).padding(horizontal = 12.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
             Column(Modifier.weight(1f)) {
-                Text("CRUSIRE", color = Color(0xFF8B5CF6), fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                Text("$currentEmail • $myRole", color = Color(0xFF9CA3AF), fontSize = 12.sp)
+                Text("CRUSIRE", color = Color(0xFF8B5CF6), fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                Text("$currentEmail • $myRole", color = Color(0xFF9CA3AF), fontSize = 11.sp, maxLines = 1)
             }
-            Button(onClick = { showAddDialog = true }, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) { Text("+ Add", fontSize = 13.sp) }
-            Spacer(Modifier.width(6.dp))
-            TextButton(onClick = onSignOut) { Text("Sign out", color = Color(0xFFA78BFA), fontSize = 13.sp) }
+            // Secret Admin Button
+            if (myRole == "admin") {
+                Button(
+                    onClick = { showAdminScreen = true },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444)),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                ) { Text("Admin", fontSize = 12.sp, color = Color.White) }
+                Spacer(Modifier.width(6.dp))
+            }
+            Button(onClick = { showAddDialog = true }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)) { Text("+ Add", fontSize = 12.sp) }
+            Spacer(Modifier.width(4.dp))
+            TextButton(onClick = onSignOut) { Text("Out", color = Color(0xFFA78BFA), fontSize = 12.sp) }
         }
 
         OutlinedTextField(value = searchQuery, onValueChange = { searchQuery = it }, placeholder = { Text("Search people or chats...") }, singleLine = true, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp))
@@ -222,6 +244,81 @@ fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: Strin
     if (showAddDialog) {
         AddPersonDialog(db, currentUid, currentEmail, { showAddDialog = false }) { contact ->
             showAddDialog = false; activeChat = contact
+        }
+    }
+}
+
+@Composable
+fun AdminScreen(db: FirebaseDatabase, onBack: () -> Unit) {
+    val users = remember { mutableStateListOf<UserProfile>() }
+    val violations = remember { mutableStateListOf<RuleViolation>() }
+
+    DisposableEffect(Unit) {
+        val usersRef = db.reference.child("users").limitToLast(100)
+        val usersListener = object : ValueEventListener {
+            override fun onDataChange(s: DataSnapshot) {
+                val list = mutableListOf<UserProfile>()
+                for (c in s.children) {
+                    val uid = c.key ?: continue
+                    val em = c.child("email").getValue(String::class.java) ?: "Unknown"
+                    val rl = c.child("role").getValue(String::class.java) ?: "user"
+                    list.add(UserProfile(uid, em, rl))
+                }
+                users.clear(); users.addAll(list)
+            }
+            override fun onCancelled(e: DatabaseError) {}
+        }
+        usersRef.addValueEventListener(usersListener)
+
+        val violRef = db.reference.child("rule_violations").limitToLast(100)
+        val violListener = object : ValueEventListener {
+            override fun onDataChange(s: DataSnapshot) {
+                val list = mutableListOf<RuleViolation>()
+                for (c in s.children) {
+                    val id = c.key ?: continue
+                    val em = c.child("actorEmail").getValue(String::class.java) ?: "Unknown"
+                    val rsn = c.child("reason").getValue(String::class.java) ?: "Rule Violation"
+                    val dtl = c.child("detail").getValue(String::class.java) ?: ""
+                    val ts = c.child("timestamp").getValue(Long::class.java) ?: 0L
+                    list.add(RuleViolation(id, em, rsn, dtl, ts))
+                }
+                violations.clear(); violations.addAll(list.reversed())
+            }
+            override fun onCancelled(e: DatabaseError) {}
+        }
+        violRef.addValueEventListener(violListener)
+        onDispose { usersRef.removeEventListener(usersListener); violRef.removeEventListener(violListener) }
+    }
+
+    Column(Modifier.fillMaxSize().background(Color(0xFF0B0D12))) {
+        Row(Modifier.fillMaxWidth().background(Color(0xFF151922)).padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onBack) { Text("← Back", color = Color(0xFF8B5CF6), fontWeight = FontWeight.Bold) }
+            Text("Admin Monitor", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        }
+        LazyColumn(Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            item { Text("Rule Violations (${violations.size})", color = Color(0xFFF87171), fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+            if (violations.isEmpty()) {
+                item { Text("No rule violations detected yet.", color = Color(0xFF9CA3AF), fontSize = 13.sp) }
+            } else {
+                items(violations, key = { it.id }) { v ->
+                    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF151922)), modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(12.dp)) {
+                            Text(v.reason, color = Color(0xFFF87171), fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            Text("User: ${v.actorEmail}", color = Color.White, fontSize = 13.sp)
+                            Text("Message: ${v.detail}", color = Color(0xFF9CA3AF), fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+            item { Spacer(Modifier.height(10.dp)); Text("All Users (${users.size})", color = Color(0xFFA78BFA), fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+            items(users, key = { it.uid }) { u ->
+                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF151922)), modifier = Modifier.fillMaxWidth()) {
+                    Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(u.email, color = Color.White, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                        Text(u.role, color = Color(0xFFA78BFA), fontSize = 12.sp)
+                    }
+                }
+            }
         }
     }
 }
@@ -349,12 +446,18 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
             Button(onClick = {
                 val clean = draft.trim()
                 if (clean.isNotEmpty() && currentUid.isNotBlank() && otherUser.uid.isNotBlank()) {
+                    // Check if message breaks rules
+                    val matchedWord = BANNED_WORDS.firstOrNull { clean.lowercase().contains(it) }
+                    if (matchedWord != null) {
+                        db.reference.child("rule_violations").push().setValue(
+                            mapOf(
+                                "actorEmail" to currentEmail,
+                                "reason" to "Used banned word: $matchedWord",
+                                "detail" to clean,
+                                "timestamp" to System.currentTimeMillis()
+                            )
+                        )
+                    }
                     db.reference.child("direct_messages").child(chatId).push().setValue(mapOf("senderUid" to currentUid, "senderEmail" to currentEmail, "text" to clean, "timestamp" to System.currentTimeMillis()))
                     db.reference.child("user_chats").child(currentUid).child(otherUser.uid).child("lastMessage").setValue(clean)
-                    db.reference.child("user_chats").child(otherUser.uid).child(currentUid).child("lastMessage").setValue(clean)
-                    draft = ""
-                }
-            }) { Text("Send") }
-        }
-    }
-}
+                    db.reference.child("user_chats").child(otherUser.uid).child(currentUid).child("lastMessage").setValu
