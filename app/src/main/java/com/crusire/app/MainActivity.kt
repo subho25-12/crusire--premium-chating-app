@@ -598,7 +598,7 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
                     db.reference.child("user_chats").child(otherUser.uid).child(currentUid).child("lastMessage").setValue(clean)
                     draft = ""
                 }
-            } {
+                            }) {
                 Text("Send")
             }
         }
