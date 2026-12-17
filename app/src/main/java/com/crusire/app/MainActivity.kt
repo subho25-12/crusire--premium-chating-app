@@ -557,7 +557,7 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
                 }
             }
         }
-        Row(
+Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(Color(0xFF151922))
@@ -598,7 +598,7 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
                     db.reference.child("user_chats").child(otherUser.uid).child(currentUid).child("lastMessage").setValue(clean)
                     draft = ""
                 }
-                            }) {
+            }) {
                 Text("Send")
             }
         }
