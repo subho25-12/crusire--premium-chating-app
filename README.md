@@ -8,7 +8,7 @@ Use JDK 17 and run `./gradlew assembleDebug`. GitHub Actions builds the debug AP
 
 ## Signed production APK
 
-The **Build signed Android APK** workflow builds a signed release APK when manually run from the Actions tab. It uses a persistent Android upload keystore supplied through repository Actions secrets; no keystore or credential is stored in this repository. If you need a new upload key, create it locally with `keytool -genkeypair -v -keystore crusire-release.jks -alias crusire -keyalg RSA -keysize 2048 -validity 10000`.
+After the workflow is merged to `main`, **Build signed Android APK** builds a signed release APK when manually run from the Actions tab. It uses a persistent Android upload keystore supplied through repository Actions secrets; no keystore or credential is stored in this repository. If you need a new upload key, create it locally with `keytool -genkeypair -v -keystore crusire-release.jks -alias crusire -keyalg RSA -keysize 2048 -validity 10000`.
 
 Create or use your release keystore, then add these repository secrets under **Settings → Secrets and variables → Actions**:
 
