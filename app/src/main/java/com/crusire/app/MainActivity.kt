@@ -66,7 +66,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private const val DB_URL = "https://causeire-943c5-default-rtdb.asia-southeast1.firebasedatabase.app"
+internal const val DB_URL = "https://causeire-943c5-default-rtdb.asia-southeast1.firebasedatabase.app"
 private val BANNED_WORDS = setOf("abuse", "harassment", "threat")
 
 private fun Modifier.liquidGlass(shape: RoundedCornerShape = RoundedCornerShape(22.dp)): Modifier =
@@ -1140,7 +1140,8 @@ fun DirectChatScreen(
     }
 
     DisposableEffect(chatId) {
-        val ref = db.reference.child("direct_messages").child(chatId).limitToLast(100)
+        val messagesRef = db.reference.child("direct_messages").child(chatId)
+        val query = messagesRef.limitToLast(100)
         val listener = object : ValueEventListener {
             override fun onDataChange(s: DataSnapshot) {
                 val list = mutableListOf<DirectMessage>()
@@ -1159,7 +1160,7 @@ fun DirectChatScreen(
                             sUid != currentUid &&
                             !c.child("readBy").hasChild(currentUid)
                         ) {
-                            ref.child(id).child("readBy").child(currentUid).setValue(ServerValue.TIMESTAMP)
+                            messagesRef.child(id).child("readBy").child(currentUid).setValue(ServerValue.TIMESTAMP)
                         }
                     }
                 }
@@ -1167,8 +1168,8 @@ fun DirectChatScreen(
             }
             override fun onCancelled(e: DatabaseError) {}
         }
-        ref.addValueEventListener(listener)
-        onDispose { ref.removeEventListener(listener) }
+        query.addValueEventListener(listener)
+        onDispose { query.removeEventListener(listener) }
     }
 
     val visible = remember(messages.toList(), msgQuery, showSearch) {
