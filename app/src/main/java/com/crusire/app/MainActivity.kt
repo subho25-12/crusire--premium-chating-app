@@ -30,13 +30,11 @@ import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.ValueEventListener
 
 private const val DB_URL = "https://causeire-943c5-default-rtdb.asia-southeast1.firebasedatabase.app"
-
-// Words that will trigger a rule violation alert for the Admin
 private val BANNED_WORDS = listOf("spam", "scam", "hack", "abuse")
 
 data class UserProfile(val uid: String = "", val email: String = "", val role: String = "user")
 data class ChatContact(val uid: String = "", val email: String = "", val lastMessage: String = "")
-data class DirectMessage(val id: String = "", val senderUid: String = "", val senderEmail: String = "", val text: String = "", val timestamp: Long = 0L)
+data class DirectMessage(val id: String = "", val senderUid: String = "", val senderEmail: String = "", val text: String = "", val timestamp: Long = 0L, val edited: Boolean = false)
 data class RuleViolation(val id: String = "", val actorEmail: String = "", val reason: String = "", val detail: String = "", val timestamp: Long = 0L)
 
 fun buildChatId(uid1: String, uid2: String): String = listOf(uid1, uid2).sorted().joinToString("_")
@@ -96,6 +94,34 @@ fun AuthScreen(auth: FirebaseAuth, db: FirebaseDatabase, onAuthSuccess: () -> Un
         ref.child("searchEmail").setValue(clean.lowercase())
         ref.child("role").get().addOnSuccessListener { if (!it.exists()) ref.child("role").setValue("user") }
     }
+
+    Column(Modifier.fillMaxSize().background(Color(0xFF0B0D12)).padding(24.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+        Text("CRUSIRE", color = Color(0xFF8B5CF6), fontSize = 32.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(6.dp))
+        Text("Sign in or create your account", color = Color(0xFF9CA3AF), fontSize = 14.sp)
+        Spacer(Modifier.height(24.dp))
+        OutlinedTextField(value = email, onValueChange = { email = it }, label = { Text("Email") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        Spacer(Modifier.height(12.dp))
+        OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Password (6+ chars)") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+        Spacer(Modifier.height(20.dp))
+        Button(onClick = {
+            if (email.isBlank() || password.length < 6) { statusText = "Enter valid email and 6+ char password."; return@Button }
+            isLoading = true; statusText = ""
+            auth.signInWithEmailAndPassword(email.trim(), password)
+                .addOnSuccessListener { res -> res.user?.uid?.let { syncUser(it, email) }; isLoading = false; onAuthSuccess() }
+                .addOnFailureListener { isLoading = false; statusText = it.localizedMessage ?: "Sign in failed" }
+        }, enabled = !isLoading, modifier = Modifier.fillMaxWidth()) { Text("Sign In") }
+        Spacer(Modifier.height(10.dp))
+        OutlinedButton(onClick = {
+            if (email.isBlank() || password.length < 6) { statusText = "Enter valid email and 6+ char password."; return@OutlinedButton }
+            isLoading = true; statusText = ""
+            auth.createUserWithEmailAndPassword(email.trim(), password)
+                .addOnSuccessListener { res -> res.user?.uid?.let { syncUser(it, email) }; isLoading = false; onAuthSuccess() }
+                .addOnFailureListener { isLoading = false; statusText = it.localizedMessage ?: "Sign up failed" }
+        }, enabled = !isLoading, modifier = Modifier.fillMaxWidth()) { Text("Create Account") }
+        if (statusText.isNotEmpty()) { Spacer(Modifier.height(14.dp)); Text(statusText, color = Color(0xFFF87171), fontSize = 13.sp) }
+    }
+}
 
     Column(Modifier.fillMaxSize().background(Color(0xFF0B0D12)).padding(24.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
         Text("CRUSIRE", color = Color(0xFF8B5CF6), fontSize = 32.sp, fontWeight = FontWeight.Bold)
