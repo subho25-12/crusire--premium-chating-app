@@ -500,6 +500,93 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
                         )
                     }
                     db.reference.child("direct_messages").child(chatId).push().setValue(
+@Composable
+fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: String, otherUser: ChatContact, onBack: () -> Unit) {
+    val chatId = remember(currentUid, otherUser.uid) { buildChatId(currentUid, otherUser.uid) }
+    var draft by remember { mutableStateOf("") }
+    var showSearch by remember { mutableStateOf(false) }
+    var msgQuery by remember { mutableStateOf("") }
+    val messages = remember { mutableStateListOf<DirectMessage>() }
+
+    DisposableEffect(chatId) {
+        val ref = db.reference.child("direct_messages").child(chatId).limitToLast(100)
+        val listener = object : ValueEventListener {
+            override fun onDataChange(s: DataSnapshot) {
+                val list = mutableListOf<DirectMessage>()
+                for (c in s.children) {
+                    val id = c.key ?: continue
+                    val sUid = c.child("senderUid").getValue(String::class.java) ?: ""
+                    val sEm = c.child("senderEmail").getValue(String::class.java) ?: ""
+                    val tx = c.child("text").getValue(String::class.java) ?: ""
+                    val ts = c.child("timestamp").getValue(Long::class.java) ?: 0L
+                    if (tx.isNotBlank()) list.add(DirectMessage(id, sUid, sEm, tx, ts))
+                }
+                messages.clear(); messages.addAll(list)
+            }
+            override fun onCancelled(e: DatabaseError) {}
+        }
+        ref.addValueEventListener(listener)
+        onDispose { ref.removeEventListener(listener) }
+    }
+
+    val visible = remember(messages.size, msgQuery, showSearch) {
+        val q = if (showSearch) msgQuery.trim().lowercase() else ""
+        if (q.isEmpty()) messages.toList() else messages.filter { it.text.lowercase().contains(q) }
+    }
+
+    Column(Modifier.fillMaxSize().background(Color(0xFF0B0D12))) {
+        Row(Modifier.fillMaxWidth().background(Color(0xFF151922)).padding(horizontal = 12.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                TextButton(onClick = onBack) { Text("<- Back", color = Color(0xFF8B5CF6), fontWeight = FontWeight.Bold) }
+                Text(otherUser.email, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            }
+            TextButton(onClick = { showSearch = !showSearch; if (!showSearch) msgQuery = "" }) {
+                Text(if (showSearch) "Done" else "Search", color = Color(0xFFA78BFA), fontSize = 13.sp)
+            }
+        }
+        if (showSearch) {
+            OutlinedTextField(value = msgQuery, onValueChange = { msgQuery = it }, placeholder = { Text("Search in chat") }, singleLine = true, modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp))
+        }
+        LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(visible, key = { it.id }) { msg ->
+                val mine = msg.senderUid == currentUid
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = if (mine) Arrangement.End else Arrangement.Start) {
+                    Card(colors = CardDefaults.cardColors(containerColor = if (mine) Color(0xFF8B5CF6) else Color(0xFF151922)), shape = RoundedCornerShape(14.dp)) {
+                        Column(Modifier.padding(12.dp)) { Text(msg.text, color = Color.White, fontSize = 15.sp) }
+                    }
+                }
+            }
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color(0xFF151922))
+                .padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = draft,
+                onValueChange = { draft = it },
+                placeholder = { Text("Message") },
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(8.dp))
+            Button(onClick = {
+                val clean = draft.trim()
+                if (clean.isNotEmpty() && currentUid.isNotBlank() && otherUser.uid.isNotBlank()) {
+                    val matchedWord = BANNED_WORDS.firstOrNull { clean.lowercase().contains(it) }
+                    if (matchedWord != null) {
+                        db.reference.child("rule_violations").push().setValue(
+                            mapOf(
+                                "actorEmail" to currentEmail,
+                                "reason" to "Used banned word: $matchedWord",
+                                "detail" to clean,
+                                "timestamp" to System.currentTimeMillis()
+                            )
+                        )
+                    }
+                    db.reference.child("direct_messages").child(chatId).push().setValue(
                         mapOf(
                             "senderUid" to currentUid,
                             "senderEmail" to currentEmail,
