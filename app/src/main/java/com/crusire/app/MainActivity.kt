@@ -49,14 +49,6 @@ class MainActivity : ComponentActivity() {
                     .setApplicationId("1:700387414919:android:21f284052de4d27f67b922")
                     .setApiKey("AIzaSyDXm7Uibbkyr9JnNntqJ1NYtOwM7vtAxiI")
                     .setDatabaseUrl(DB_URL)
-                    .build()
-                FirebaseApp.initializeApp(this, options)
-            }
-            null
-        } catch (t: Throwable) { "${t::class.java.simpleName}: ${t.message}" }
-
-        setContent {
-            MaterialTheme(colorScheme = darkColorScheme(primary = Color(0xFF8B5CF6), background = Color(0xFF0B0D12), surface = Color(0xFF151922))) {
                 if (initError != null) {
                     Box(Modifier.fillMaxSize().background(Color(0xFF0B0D12)).padding(24.dp), contentAlignment = Alignment.Center) {
                         Text(initError, color = Color(0xFFF87171))
@@ -122,36 +114,7 @@ fun AuthScreen(auth: FirebaseAuth, db: FirebaseDatabase, onAuthSuccess: () -> Un
         if (statusText.isNotEmpty()) { Spacer(Modifier.height(14.dp)); Text(statusText, color = Color(0xFFF87171), fontSize = 13.sp) }
     }
 }
-
-    Column(Modifier.fillMaxSize().background(Color(0xFF0B0D12)).padding(24.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-        Text("CRUSIRE", color = Color(0xFF8B5CF6), fontSize = 32.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(6.dp))
-        Text("Sign in or create your account", color = Color(0xFF9CA3AF), fontSize = 14.sp)
-        Spacer(Modifier.height(24.dp))
-        OutlinedTextField(value = email, onValueChange = { email = it }, label = { Text("Email") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-        Spacer(Modifier.height(12.dp))
-        OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Password (6+ chars)") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
-        Spacer(Modifier.height(20.dp))
-        Button(onClick = {
-            if (email.isBlank() || password.length < 6) { statusText = "Enter valid email and 6+ char password."; return@Button }
-            isLoading = true; statusText = ""
-            auth.signInWithEmailAndPassword(email.trim(), password)
-                .addOnSuccessListener { res -> res.user?.uid?.let { syncUser(it, email) }; isLoading = false; onAuthSuccess() }
-                .addOnFailureListener { isLoading = false; statusText = it.localizedMessage ?: "Sign in failed" }
-        }, enabled = !isLoading, modifier = Modifier.fillMaxWidth()) { Text("Sign In") }
-        Spacer(Modifier.height(10.dp))
-        OutlinedButton(onClick = {
-            if (email.isBlank() || password.length < 6) { statusText = "Enter valid email and 6+ char password."; return@OutlinedButton }
-            isLoading = true; statusText = ""
-            auth.createUserWithEmailAndPassword(email.trim(), password)
-                .addOnSuccessListener { res -> res.user?.uid?.let { syncUser(it, email) }; isLoading = false; onAuthSuccess() }
-                .addOnFailureListener { isLoading = false; statusText = it.localizedMessage ?: "Sign up failed" }
-        }, enabled = !isLoading, modifier = Modifier.fillMaxWidth()) { Text("Create Account") }
-        if (statusText.isNotEmpty()) { Spacer(Modifier.height(14.dp)); Text(statusText, color = Color(0xFFF87171), fontSize = 13.sp) }
-    }
 }
-
-
 @Composable
 fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: String, onSignOut: () -> Unit) {
     var myRole by remember { mutableStateOf("user") }
