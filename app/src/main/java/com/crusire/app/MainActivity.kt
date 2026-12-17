@@ -218,7 +218,7 @@ private fun CrusireHomeApp(db: FirebaseDatabase, user: FirebaseUser, onSignOut: 
     LaunchedEffect(uid) {
         db.reference.child("users").child(uid).child("username").get()
             .addOnSuccessListener { ownUsername = it.getValue(String::class.java).orEmpty() }
-        user.getIdTokenResult(true).addOnSuccessListener { token ->
+        user.getIdToken(true).addOnSuccessListener { token ->
             owner = token.claims["owner"] == true
             @Suppress("UNCHECKED_CAST")
             val claims = token.claims["adminPermissions"] as? Map<String, Any?>
