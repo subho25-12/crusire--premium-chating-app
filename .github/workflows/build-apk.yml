@@ -23,25 +23,24 @@ jobs:
 
       - name: Generate App Icon
         run: |
+          set -euo pipefail
           LOGO="file_000000009c648211b2f2e41a0c99807f.png"
-          if [ -f "$LOGO" ]; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq imagemagick
-            mkdir -p app/src/main/res/mipmap-{mdpi,hdpi,xhdpi,xxhdpi,xxxhdpi}
-            find app/src/main/res/mipmap-* -name "ic_launcher*.webp" -delete
-            rm -rf app/src/main/res/mipmap-anydpi-v26
-            CMD="convert"
-            command -v magick >/dev/null 2>&1 && CMD="magick"
-            $CMD "$LOGO" -resize 48x48   app/src/main/res/mipmap-mdpi/ic_launcher.png
-            $CMD "$LOGO" -resize 72x72   app/src/main/res/mipmap-hdpi/ic_launcher.png
-            $CMD "$LOGO" -resize 96x96   app/src/main/res/mipmap-xhdpi/ic_launcher.png
-            $CMD "$LOGO" -resize 144x144 app/src/main/res/mipmap-xxhdpi/ic_launcher.png
-            $CMD "$LOGO" -resize 192x192 app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
-            cp app/src/main/res/mipmap-mdpi/ic_launcher.png app/src/main/res/mipmap-mdpi/ic_launcher_round.png
-            cp app/src/main/res/mipmap-hdpi/ic_launcher.png app/src/main/res/mipmap-hdpi/ic_launcher_round.png
-            cp app/src/main/res/mipmap-xhdpi/ic_launcher.png app/src/main/res/mipmap-xhdpi/ic_launcher_round.png
-            cp app/src/main/res/mipmap-xxhdpi/ic_launcher.png app/src/main/res/mipmap-xxhdpi/ic_launcher_round.png
-            cp app/src/main/res/mipmap-xxxhdpi/ic_launcher.png app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png
-          fi
+          test -f "$LOGO" || { echo "Missing launcher logo: $LOGO" >&2; exit 1; }
+          sudo apt-get update -qq && sudo apt-get install -y -qq imagemagick
+          mkdir -p app/src/main/res/mipmap-{mdpi,hdpi,xhdpi,xxhdpi,xxxhdpi}
+          find app/src/main/res -type f -path '*/mipmap-*' -name 'ic_launcher*.webp' -delete
+          rm -rf app/src/main/res/mipmap-anydpi-v26
+          ICON_TOOL=convert
+          if command -v magick >/dev/null 2>&1; then ICON_TOOL=magick; fi
+
+          for density in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
+            name="${density%%:*}"
+            size="${density##*:}"
+            dir="app/src/main/res/mipmap-$name"
+            "$ICON_TOOL" "$LOGO" -resize "${size}x${size}^" -gravity center \
+              -background none -extent "${size}x${size}" "$dir/ic_launcher.png"
+            cp "$dir/ic_launcher.png" "$dir/ic_launcher_round.png"
+          done
 
       - name: Build Debug APK
         run: ./gradlew assembleDebug
