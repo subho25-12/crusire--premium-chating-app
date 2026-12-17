@@ -5,6 +5,11 @@ plugins {
     id("com.google.gms.google-services")
 }
 
+val releaseStorePath = providers.environmentVariable("ANDROID_KEYSTORE_PATH")
+val releaseStorePassword = providers.environmentVariable("ANDROID_KEYSTORE_PASSWORD")
+val releaseKeyAlias = providers.environmentVariable("ANDROID_KEY_ALIAS")
+val releaseKeyPassword = providers.environmentVariable("ANDROID_KEY_PASSWORD")
+
 android {
     namespace = "com.crusire.app"
     compileSdk = 36
@@ -17,9 +22,21 @@ android {
         versionName = "1.3.0"
     }
 
+    signingConfigs {
+        create("release") {
+            if (releaseStorePath.isPresent) {
+                storeFile = file(releaseStorePath.get())
+                storePassword = releaseStorePassword.orNull
+                keyAlias = releaseKeyAlias.orNull
+                keyPassword = releaseKeyPassword.orNull
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 

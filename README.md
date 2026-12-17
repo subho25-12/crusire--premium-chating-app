@@ -6,6 +6,19 @@ CRUSIRE is an Android chat app built with Kotlin, Jetpack Compose, Firebase Auth
 
 Use JDK 17 and run `./gradlew assembleDebug`. GitHub Actions builds the debug APK on pushes to `main`, pull requests, or manual dispatch.
 
+## Signed production APK
+
+The **Build signed Android APK** workflow builds a signed release APK when manually run from the Actions tab. It uses a persistent Android upload keystore supplied through repository Actions secrets; no keystore or credential is stored in this repository. If you need a new upload key, create it locally with `keytool -genkeypair -v -keystore crusire-release.jks -alias crusire -keyalg RSA -keysize 2048 -validity 10000`.
+
+Create or use your release keystore, then add these repository secrets under **Settings → Secrets and variables → Actions**:
+
+- `ANDROID_KEYSTORE_BASE64`: base64-encoded keystore file (`base64 -w 0 your-release-key.jks`)
+- `ANDROID_KEYSTORE_PASSWORD`
+- `ANDROID_KEY_ALIAS`
+- `ANDROID_KEY_PASSWORD`
+
+In GitHub, open **Actions → Build signed Android APK → Run workflow**. After a successful run, open the run summary, download the `CRUSIRE-production-apk` artifact ZIP, and extract `app-release.apk`. Do not lose or replace the keystore: future updates must be signed with the same key. This repository is a native Android app, so EAS and `EXPO_TOKEN` are not used.
+
 ## Firebase setup
 
 The existing `app/google-services.json` configures Firebase project `causeire-943c5`; do not replace it with invented credentials. Enable Email/Password in Firebase Authentication and deploy `database.rules.json` to the Realtime Database before testing accounts or chats.
