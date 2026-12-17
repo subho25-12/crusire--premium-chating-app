@@ -1,10 +1,20 @@
 package com.crusire.app
 
+import android.content.ContentResolver
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Bundle
+import android.util.Base64
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -17,6 +27,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -28,11 +41,16 @@ import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseError
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.ValueEventListener
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private const val DB_URL = "https://causeire-943c5-default-rtdb.asia-southeast1.firebasedatabase.app"
 private val BANNED_WORDS = setOf("abuse", "harassment", "threat")
 
-private data class ChatContact(val uid: String, val email: String, val lastMessage: String)
+data class ChatContact(val uid: String, val email: String, val lastMessage: String)
 private data class DirectMessage(
     val id: String,
     val senderUid: String,
@@ -144,6 +162,7 @@ fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: Strin
     var myRole by remember { mutableStateOf("user") }
     var activeChat by remember { mutableStateOf<ChatContact?>(null) }
     var showAdminScreen by remember { mutableStateOf(false) }
+    var showProfileScreen by remember { mutableStateOf(false) }
     var showAddDialog by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     val contacts = remember { mutableStateListOf<ChatContact>() }
@@ -191,6 +210,12 @@ fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: Strin
         return
     }
 
+    if (showProfileScreen) {
+        BackHandler { showProfileScreen = false }
+        ProfileScreen(db, currentUid, currentEmail) { showProfileScreen = false }
+        return
+    }
+
     val opened = activeChat
     if (opened != null) {
         BackHandler { activeChat = null }
@@ -218,6 +243,9 @@ fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: Strin
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                 ) { Text("Admin", fontSize = 12.sp, color = Color.White) }
                 Spacer(Modifier.width(6.dp))
+            }
+            TextButton(onClick = { showProfileScreen = true }) {
+                Text("Profile", color = Color(0xFFA78BFA), fontSize = 12.sp)
             }
             Button(onClick = { showAddDialog = true }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)) { Text("+ Add", fontSize = 12.sp) }
             Spacer(Modifier.width(4.dp))
@@ -495,5 +523,236 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
                 Text("Send")
             }
         }
+    }
+}
+
+@Composable
+private fun ProfileScreen(
+    db: FirebaseDatabase,
+    currentUid: String,
+    currentEmail: String,
+    onBack: () -> Unit
+) {
+    var displayName by remember(currentUid) {
+        mutableStateOf(currentEmail.substringBefore('@').ifBlank { "user" })
+    }
+    var photoBase64 by remember(currentUid) { mutableStateOf<String?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    var processingPhoto by remember { mutableStateOf(false) }
+    var feedback by remember { mutableStateOf("") }
+    var feedbackIsError by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val userRef = remember(db, currentUid) { db.reference.child("users").child(currentUid) }
+
+    DisposableEffect(userRef) {
+        val listener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                snapshot.child("displayName").getValue(String::class.java)
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { displayName = it }
+                photoBase64 = snapshot.child("photoBase64").getValue(String::class.java)
+            }
+
+            override fun onCancelled(error: DatabaseError) {
+                feedback = error.message
+                feedbackIsError = true
+            }
+        }
+        userRef.addValueEventListener(listener)
+        onDispose { userRef.removeEventListener(listener) }
+    }
+
+    val avatar = remember(photoBase64) {
+        photoBase64?.takeIf { it.isNotBlank() }?.let { encoded ->
+            try {
+                val bytes = Base64.decode(encoded, Base64.DEFAULT)
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            } catch (_: IllegalArgumentException) {
+                null
+            }
+        }
+    }
+    val photoPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            processingPhoto = true
+            feedback = ""
+            scope.launch {
+                try {
+                    photoBase64 = withContext(Dispatchers.IO) {
+                        encodeProfilePhoto(context.contentResolver, uri)
+                    }
+                    feedback = "Photo selected. Save to apply it."
+                    feedbackIsError = false
+                } catch (error: IOException) {
+                    feedback = error.localizedMessage ?: "Unable to read the selected photo."
+                    feedbackIsError = true
+                } catch (error: SecurityException) {
+                    feedback = error.localizedMessage ?: "Permission to read the selected photo was denied."
+                    feedbackIsError = true
+                } finally {
+                    processingPhoto = false
+                }
+            }
+        }
+    }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(Color(0xFF0B0D12))
+            .padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onBack) {
+                Text("<- Back", color = Color(0xFFA78BFA), fontWeight = FontWeight.Bold)
+            }
+            Text("Profile", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        }
+        Spacer(Modifier.height(24.dp))
+        Box(
+            Modifier
+                .size(112.dp)
+                .clip(CircleShape)
+                .background(Color(0xFF8B5CF6))
+                .border(2.dp, Color(0xFFA78BFA), CircleShape)
+                .clickable {
+                    photoPicker.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                    )
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            if (avatar == null) {
+                Text(
+                    displayName.firstOrNull()?.uppercase() ?: "?",
+                    color = Color.White,
+                    fontSize = 36.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            } else {
+                Image(
+                    bitmap = avatar,
+                    contentDescription = "Profile photo",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+            Box(
+                Modifier
+                    .align(Alignment.BottomEnd)
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFF151922))
+                    .border(2.dp, Color(0xFF0B0D12), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("Edit", color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        Text(
+            if (processingPhoto) "Loading photo..." else "Tap the avatar to change your photo",
+            color = Color(0xFF9CA3AF),
+            fontSize = 13.sp
+        )
+        Spacer(Modifier.height(24.dp))
+        OutlinedTextField(
+            value = displayName,
+            onValueChange = {
+                displayName = it
+                feedback = ""
+            },
+            label = { Text("Display name") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(16.dp))
+        Button(
+            onClick = {
+                val trimmedName = displayName.trim()
+                if (trimmedName.isEmpty()) {
+                    feedback = "Display name cannot be empty."
+                    feedbackIsError = true
+                    return@Button
+                }
+                if (currentUid.isBlank()) {
+                    feedback = "Unable to save profile without a signed-in user."
+                    feedbackIsError = true
+                    return@Button
+                }
+                saving = true
+                feedback = ""
+                userRef.updateChildren(
+                    mapOf("displayName" to trimmedName, "photoBase64" to photoBase64)
+                ).addOnSuccessListener {
+                    displayName = trimmedName
+                    feedback = "Profile saved."
+                    feedbackIsError = false
+                    saving = false
+                }.addOnFailureListener { error ->
+                    feedback = error.localizedMessage ?: "Unable to save profile."
+                    feedbackIsError = true
+                    saving = false
+                }
+            },
+            enabled = !saving && !processingPhoto,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(if (saving) "Saving..." else "Save")
+        }
+        if (feedback.isNotEmpty()) {
+            Spacer(Modifier.height(12.dp))
+            Text(
+                feedback,
+                color = if (feedbackIsError) Color(0xFFF87171) else Color(0xFFA78BFA),
+                fontSize = 13.sp
+            )
+        }
+    }
+}
+
+private fun encodeProfilePhoto(contentResolver: ContentResolver, uri: Uri): String {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    val boundsStream = contentResolver.openInputStream(uri)
+        ?: throw IOException("Unable to open the selected photo.")
+    boundsStream.use { BitmapFactory.decodeStream(it, null, bounds) }
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+        throw IOException("The selected file is not a supported image.")
+    }
+
+    var sampleSize = 1
+    while (maxOf(bounds.outWidth, bounds.outHeight) / sampleSize > 1024) {
+        sampleSize *= 2
+    }
+    val options = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+    val imageStream = contentResolver.openInputStream(uri)
+        ?: throw IOException("Unable to reopen the selected photo.")
+    val bitmap = imageStream.use { BitmapFactory.decodeStream(it, null, options) }
+        ?: throw IOException("Unable to decode the selected photo.")
+    val scale = minOf(1f, 512f / maxOf(bitmap.width, bitmap.height))
+    val profileBitmap = if (scale < 1f) {
+        Bitmap.createScaledBitmap(
+            bitmap,
+            (bitmap.width * scale).toInt().coerceAtLeast(1),
+            (bitmap.height * scale).toInt().coerceAtLeast(1),
+            true
+        ).also { bitmap.recycle() }
+    } else {
+        bitmap
+    }
+
+    return try {
+        ByteArrayOutputStream().use { output ->
+            if (!profileBitmap.compress(Bitmap.CompressFormat.JPEG, 82, output)) {
+                throw IOException("Unable to encode the selected photo.")
+            }
+            Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP)
+        }
+    } finally {
+        profileBitmap.recycle()
     }
 }
