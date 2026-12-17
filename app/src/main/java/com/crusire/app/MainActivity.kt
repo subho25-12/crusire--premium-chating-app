@@ -439,14 +439,24 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
                 }
             }
         }
-
-        Row(Modifier.fillMaxWidth().background(Color(0xFF151922)).padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(value = draft, onValueChange = { draft = it }, placeholder = { Text("Message") }, singleLine = true, modifier = Modifier.weight(1f))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color(0xFF151922))
+                .padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = draft,
+                onValueChange = { draft = it },
+                placeholder = { Text("Message") },
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
             Spacer(Modifier.width(8.dp))
             Button(onClick = {
                 val clean = draft.trim()
                 if (clean.isNotEmpty() && currentUid.isNotBlank() && otherUser.uid.isNotBlank()) {
-                    // Check if message breaks rules
                     val matchedWord = BANNED_WORDS.firstOrNull { clean.lowercase().contains(it) }
                     if (matchedWord != null) {
                         db.reference.child("rule_violations").push().setValue(
@@ -458,6 +468,22 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
                             )
                         )
                     }
-                    db.reference.child("direct_messages").child(chatId).push().setValue(mapOf("senderUid" to currentUid, "senderEmail" to currentEmail, "text" to clean, "timestamp" to System.currentTimeMillis()))
+                    db.reference.child("direct_messages").child(chatId).push().setValue(
+                        mapOf(
+                            "senderUid" to currentUid,
+                            "senderEmail" to currentEmail,
+                            "text" to clean,
+                            "timestamp" to System.currentTimeMillis()
+                        )
+                    )
                     db.reference.child("user_chats").child(currentUid).child(otherUser.uid).child("lastMessage").setValue(clean)
-                    db.reference.child("user_chats").child(otherUser.uid).child(currentUid).child("lastMessage").setValu
+                    db.reference.child("user_chats").child(otherUser.uid).child(currentUid).child("lastMessage").setValue(clean)
+                    draft = ""
+                }
+            }) {
+                Text("Send")
+            }
+        }
+    }
+}
+
