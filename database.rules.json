@@ -1,0 +1,52 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "users": {
+      ".read": "auth != null",
+      ".indexOn": ["searchUsername", "searchEmail"],
+      "$uid": {
+        ".write": "auth != null && auth.uid == $uid",
+        ".validate": "newData.child('uid').val() == $uid && (!newData.child('role').exists() || newData.child('role').val() == data.child('role').val())"
+      }
+    },
+    "usernames": {
+      "$username": {
+        ".read": "auth != null",
+        ".write": "auth != null && ((!data.exists() && newData.val() == auth.uid) || (data.val() == auth.uid && !newData.exists()))",
+        ".validate": "newData.isString()"
+      }
+    },
+    "user_chats": {
+      "$uid": {
+        ".read": "auth != null && auth.uid == $uid",
+        "$peerUid": {
+          ".write": "auth != null && (auth.uid == $uid || (auth.uid == $peerUid && ((data.child('chatId').exists() && root.child('direct_messages').child(data.child('chatId').val()).child('participants').child(auth.uid).val() == true) || (newData.child('chatId').exists() && root.child('direct_messages').child(newData.child('chatId').val()).child('participants').child(auth.uid).val() == true))))",
+          ".validate": "newData.hasChildren(['email', 'username', 'lastMessage', 'chatId'])"
+        }
+      }
+    },
+    "direct_messages": {
+      "$chatId": {
+        ".read": "auth != null && root.child('direct_messages').child($chatId).child('participants').child(auth.uid).val() == true",
+        "participants": {
+          "$uid": {
+            ".read": "auth != null && (auth.uid == $uid || data.parent().child(auth.uid).val() == true)",
+            ".write": "auth != null && newData.val() == true && ($chatId == auth.uid + '_' + $uid || $chatId == $uid + '_' + auth.uid) && (auth.uid == $uid || data.parent().child(auth.uid).val() == true)",
+            ".validate": "newData.val() == true"
+          }
+        },
+        "messages": {
+          "$messageId": {
+            ".read": "auth != null && root.child('direct_messages').child($chatId).child('participants').child(auth.uid).val() == true",
+            ".write": "auth != null && root.child('direct_messages').child($chatId).child('participants').child(auth.uid).val() == true && ((!data.exists() && newData.child('senderUid').val() == auth.uid && newData.child('senderEmail').val() == auth.token.email) || (data.child('senderUid').val() == auth.uid && newData.child('senderUid').val() == data.child('senderUid').val() && newData.child('senderEmail').val() == data.child('senderEmail').val() && newData.child('timestamp').val() == data.child('timestamp').val()) || (!newData.exists() && (data.child('senderUid').val() == auth.uid || auth.token.owner == true || auth.token.adminPermissions.chat_moderation == true)))",
+            ".validate": "!newData.exists() || (newData.hasChildren(['senderUid', 'senderEmail', 'text', 'timestamp']) && newData.child('senderUid').val() is string && newData.child('senderEmail').val() == auth.token.email && newData.child('text').val() is string && newData.child('text').val().length > 0 && newData.child('text').val().length <= 4000 && newData.child('timestamp').val() is number && (data.exists() || (newData.child('timestamp').val() >= now - 60000 && newData.child('timestamp').val() <= now + 60000)))"
+          }
+        }
+      }
+    },
+    "rule_violations": {
+      ".read": "auth != null && (auth.token.owner == true || auth.token.adminPermissions.reports == true || auth.token.adminPermissions.chat_moderation == true)"
+    }
+  }
+}
