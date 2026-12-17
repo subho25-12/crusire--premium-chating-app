@@ -1,9 +1,14 @@
 package com.crusire.app
 
+import android.Manifest
+import android.app.Activity
 import android.content.ContentResolver
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.util.Base64
 import android.widget.Toast
@@ -19,6 +24,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -36,17 +42,26 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.auth.OAuthProvider
+import com.google.firebase.auth.PhoneAuthOptions
+import com.google.firebase.auth.PhoneAuthProvider
 import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseError
 import com.google.firebase.database.FirebaseDatabase
+import com.google.firebase.database.ServerValue
 import com.google.firebase.database.ValueEventListener
+import com.google.firebase.messaging.FirebaseMessaging
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -81,9 +96,16 @@ private data class DirectMessage(
     val senderEmail: String,
     val text: String,
     val timestamp: Long,
+    val photoBase64: String? = null,
+    val readBy: Set<String> = emptySet()
+)
+private data class UserProfile(
+    val uid: String,
+    val email: String,
+    val role: String,
+    val displayName: String = "",
     val photoBase64: String? = null
 )
-private data class UserProfile(val uid: String, val email: String, val role: String)
 private data class RuleViolation(
     val id: String,
     val actorEmail: String,
@@ -94,6 +116,9 @@ private data class RuleViolation(
 
 private fun buildChatId(first: String, second: String): String =
     listOf(first, second).sorted().joinToString("_")
+
+private fun publicIdentity(user: FirebaseUser): String =
+    user.email ?: user.displayName ?: "user-${user.uid.takeLast(6)}"
 
 private fun updateChatPreview(
     db: FirebaseDatabase,
@@ -117,9 +142,63 @@ private fun updateChatPreview(
     }
 }
 
+@Composable
+private fun OnlineUserBadge(user: UserProfile, onClick: () -> Unit) {
+    val avatar = remember(user.photoBase64) {
+        user.photoBase64?.takeIf { it.isNotBlank() }?.let { encoded ->
+            try {
+                val bytes = Base64.decode(encoded, Base64.DEFAULT)
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            } catch (_: IllegalArgumentException) {
+                null
+            }
+        }
+    }
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier.width(72.dp).clickable(onClick = onClick).padding(vertical = 6.dp)
+    ) {
+        Box(
+            Modifier.size(58.dp).clip(CircleShape)
+                .background(Brush.linearGradient(listOf(Color(0xFF38BDF8), Color(0xFF8B5CF6))))
+                .border(1.dp, Color(0x99FFFFFF), CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            if (avatar == null) {
+                Text(
+                    (user.displayName.ifBlank { user.email }).firstOrNull()?.uppercase() ?: "?",
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold
+                )
+            } else {
+                Image(
+                    bitmap = avatar,
+                    contentDescription = "${user.displayName.ifBlank { user.email }} profile photo",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+            Box(
+                Modifier.align(Alignment.BottomEnd).size(16.dp).clip(CircleShape)
+                    .background(Color(0xFF0B0D12)).padding(2.dp)
+                    .clip(CircleShape).background(Color(0xFF22C55E))
+            )
+        }
+        Text(
+            user.displayName.ifBlank { user.email.substringBefore('@') },
+            color = Color(0xFFE2E8F0),
+            fontSize = 11.sp,
+            maxLines = 1
+        )
+    }
+}
+
 class MainActivity : ComponentActivity() {
+    private var pendingNotificationChatId by mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingNotificationChatId = intent.getStringExtra("chatId")
         val initError: String? = try {
             if (FirebaseApp.getApps(this).isEmpty()) {
                 val options = FirebaseOptions.fromResource(this) ?: FirebaseOptions.Builder()
@@ -148,49 +227,194 @@ class MainActivity : ComponentActivity() {
                     val auth = remember { FirebaseAuth.getInstance() }
                     val db = remember { FirebaseDatabase.getInstance(DB_URL) }
                     var currentUser by remember { mutableStateOf(auth.currentUser) }
+                    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+                        ActivityResultContracts.RequestPermission()
+                    ) {}
+                    LaunchedEffect(currentUser?.uid) {
+                        if (
+                            currentUser != null &&
+                            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            ContextCompat.checkSelfPermission(
+                                this@MainActivity,
+                                Manifest.permission.POST_NOTIFICATIONS
+                            ) != PackageManager.PERMISSION_GRANTED
+                        ) {
+                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    }
                     if (currentUser == null) {
                         AuthScreen(auth, db) { currentUser = auth.currentUser }
                     } else {
-                        CrusireHomeApp(db, currentUser?.uid ?: "", currentUser?.email ?: "user") {
-                            auth.signOut()
-                            currentUser = null
+                        CrusireHomeApp(
+                            db,
+                            currentUser?.uid ?: "",
+                            currentUser?.let(::publicIdentity) ?: "user",
+                            pendingNotificationChatId,
+                            onNotificationChatOpened = { pendingNotificationChatId = null }
+                        ) {
+                            val signedOutUid = currentUser?.uid
+                            if (signedOutUid == null) {
+                                auth.signOut()
+                                currentUser = null
+                            } else {
+                                db.reference.child("users").child(signedOutUid).updateChildren(
+                                    mapOf("online" to false, "lastSeen" to ServerValue.TIMESTAMP)
+                                ).addOnCompleteListener {
+                                    FirebaseMessaging.getInstance().token.addOnCompleteListener { tokenTask ->
+                                        if (!tokenTask.isSuccessful) {
+                                            auth.signOut()
+                                            currentUser = null
+                                        } else {
+                                            db.reference.child("device_tokens").child(signedOutUid)
+                                                .child(tokenTask.result).removeValue()
+                                                .addOnCompleteListener {
+                                                    auth.signOut()
+                                                    currentUser = null
+                                                }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
         }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        pendingNotificationChatId = intent.getStringExtra("chatId")
+    }
 }
 
 @Composable
 private fun AuthScreen(auth: FirebaseAuth, db: FirebaseDatabase, onAuthSuccess: () -> Unit) {
+    val context = LocalContext.current
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
+    var phoneNumber by remember { mutableStateOf("") }
+    var verificationCode by remember { mutableStateOf("") }
+    var verificationId by remember { mutableStateOf<String?>(null) }
     var statusText by remember { mutableStateOf("") }
     var isLoading by remember { mutableStateOf(false) }
+
     fun syncUser(uid: String, raw: String) {
         val clean = raw.trim()
         val ref = db.reference.child("users").child(uid)
         ref.child("uid").setValue(uid)
-        ref.child("email").setValue(clean)
-        ref.child("searchEmail").setValue(clean.lowercase())
+        if (clean.isNotEmpty()) {
+            ref.child("email").setValue(clean)
+            ref.child("searchEmail").setValue(clean.lowercase())
+        }
         ref.child("role").get().addOnSuccessListener { if (!it.exists()) ref.child("role").setValue("user") }
+        ref.child("showOnline").get().addOnSuccessListener { if (!it.exists()) ref.child("showOnline").setValue(true) }
     }
 
-    Column(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFF101A2D), Color(0xFF090D16), Color(0xFF151126)))).padding(24.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+    fun finishSignIn(user: FirebaseUser?) {
+        if (user == null) {
+            isLoading = false
+            statusText = "Authentication succeeded without a user account."
+            return
+        }
+        syncUser(user.uid, publicIdentity(user))
+        isLoading = false
+        onAuthSuccess()
+    }
+
+    fun signInWithProvider(providerId: String) {
+        val activity = context as? Activity
+        if (activity == null) {
+            statusText = "Unable to open the sign-in provider."
+            return
+        }
+        isLoading = true
+        statusText = ""
+        val provider = OAuthProvider.newBuilder(providerId).build()
+        auth.startActivityForSignInWithProvider(activity, provider)
+            .addOnSuccessListener { result -> finishSignIn(result.user) }
+            .addOnFailureListener {
+                isLoading = false
+                statusText = it.localizedMessage ?: "Sign in with ${providerId.substringBefore('.')} failed."
+            }
+    }
+
+    fun startPhoneVerification() {
+        val phone = phoneNumber.trim()
+        val activity = context as? Activity
+        if (!phone.startsWith("+") || phone.length < 8) {
+            statusText = "Enter a phone number with its country code (for example, +15551234567)."
+            return
+        }
+        if (activity == null) {
+            statusText = "Unable to start phone verification."
+            return
+        }
+        isLoading = true
+        statusText = ""
+        val callbacks = object : PhoneAuthProvider.OnVerificationStateChangedCallbacks() {
+            override fun onVerificationCompleted(credential: com.google.firebase.auth.PhoneAuthCredential) {
+                auth.signInWithCredential(credential)
+                    .addOnSuccessListener { result -> finishSignIn(result.user) }
+                    .addOnFailureListener {
+                        isLoading = false
+                        statusText = it.localizedMessage ?: "Phone sign in failed."
+                    }
+            }
+
+            override fun onVerificationFailed(error: com.google.firebase.FirebaseException) {
+                isLoading = false
+                statusText = error.localizedMessage ?: "Phone verification failed."
+            }
+
+            override fun onCodeSent(id: String, token: PhoneAuthProvider.ForceResendingToken) {
+                verificationId = id
+                isLoading = false
+                statusText = "Verification code sent."
+            }
+        }
+        val options = PhoneAuthOptions.newBuilder(auth)
+            .setPhoneNumber(phone)
+            .setTimeout(60L, TimeUnit.SECONDS)
+            .setActivity(activity)
+            .setCallbacks(callbacks)
+            .build()
+        PhoneAuthProvider.verifyPhoneNumber(options)
+    }
+
+    Column(
+        Modifier.fillMaxSize()
+            .background(Brush.verticalGradient(listOf(Color(0xFF101A2D), Color(0xFF090D16), Color(0xFF151126))))
+            .verticalScroll(rememberScrollState())
+            .padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
         Text("CRUSIRE", color = Color(0xFF8B5CF6), fontSize = 32.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(6.dp))
         Text("Sign in or create your account", color = Color(0xFF9CA3AF), fontSize = 14.sp)
         Spacer(Modifier.height(24.dp))
         OutlinedTextField(value = email, onValueChange = { email = it }, label = { Text("Email") }, singleLine = true, modifier = Modifier.fillMaxWidth())
         Spacer(Modifier.height(12.dp))
-        OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Password (6+ chars)") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(
+            value = password,
+            onValueChange = { password = it },
+            label = { Text("Password (6+ chars)") },
+            singleLine = true,
+            visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.align(Alignment.Start)) {
+            Checkbox(checked = showPassword, onCheckedChange = { showPassword = it })
+            Text("Show password", color = Color(0xFFCBD5E1), fontSize = 13.sp)
+        }
         Spacer(Modifier.height(20.dp))
         Button(onClick = {
             if (email.isBlank() || password.length < 6) { statusText = "Enter valid email and 6+ char password."; return@Button }
             isLoading = true; statusText = ""
             auth.signInWithEmailAndPassword(email.trim(), password)
-                .addOnSuccessListener { res -> res.user?.uid?.let { syncUser(it, email) }; isLoading = false; onAuthSuccess() }
+                .addOnSuccessListener { finishSignIn(it.user) }
                 .addOnFailureListener { isLoading = false; statusText = it.localizedMessage ?: "Sign in failed" }
         }, enabled = !isLoading, modifier = Modifier.fillMaxWidth()) { Text("Sign In") }
         Spacer(Modifier.height(10.dp))
@@ -198,14 +422,76 @@ private fun AuthScreen(auth: FirebaseAuth, db: FirebaseDatabase, onAuthSuccess: 
             if (email.isBlank() || password.length < 6) { statusText = "Enter valid email and 6+ char password."; return@OutlinedButton }
             isLoading = true; statusText = ""
             auth.createUserWithEmailAndPassword(email.trim(), password)
-                .addOnSuccessListener { res -> res.user?.uid?.let { syncUser(it, email) }; isLoading = false; onAuthSuccess() }
+                .addOnSuccessListener { finishSignIn(it.user) }
                 .addOnFailureListener { isLoading = false; statusText = it.localizedMessage ?: "Sign up failed" }
         }, enabled = !isLoading, modifier = Modifier.fillMaxWidth()) { Text("Create Account") }
+        Spacer(Modifier.height(16.dp))
+        OutlinedButton(
+            onClick = { signInWithProvider("google.com") },
+            enabled = !isLoading,
+            modifier = Modifier.fillMaxWidth()
+        ) { Text("Continue with Google") }
+        OutlinedButton(
+            onClick = { signInWithProvider("apple.com") },
+            enabled = !isLoading,
+            modifier = Modifier.fillMaxWidth()
+        ) { Text("Continue with Apple") }
+        Spacer(Modifier.height(16.dp))
+        Text("Sign in with phone", color = Color.White, fontWeight = FontWeight.SemiBold, modifier = Modifier.align(Alignment.Start))
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = phoneNumber,
+            onValueChange = { phoneNumber = it },
+            label = { Text("Phone number with country code") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        val activeVerificationId = verificationId
+        if (activeVerificationId == null) {
+            OutlinedButton(
+                onClick = { startPhoneVerification() },
+                enabled = !isLoading,
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
+            ) { Text(if (isLoading) "Sending code..." else "Send verification code") }
+        } else {
+            OutlinedTextField(
+                value = verificationCode,
+                onValueChange = { verificationCode = it },
+                label = { Text("SMS verification code") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
+            )
+            Button(
+                onClick = {
+                    if (verificationCode.isBlank()) {
+                        statusText = "Enter the verification code."
+                        return@Button
+                    }
+                    isLoading = true
+                    val credential = PhoneAuthProvider.getCredential(activeVerificationId, verificationCode.trim())
+                    auth.signInWithCredential(credential)
+                        .addOnSuccessListener { finishSignIn(it.user) }
+                        .addOnFailureListener {
+                            isLoading = false
+                            statusText = it.localizedMessage ?: "Phone sign in failed."
+                        }
+                },
+                enabled = !isLoading,
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
+            ) { Text(if (isLoading) "Verifying..." else "Verify and sign in") }
+        }
         if (statusText.isNotEmpty()) { Spacer(Modifier.height(14.dp)); Text(statusText, color = Color(0xFFF87171), fontSize = 13.sp) }
     }
 }
 @Composable
-fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: String, onSignOut: () -> Unit) {
+fun CrusireHomeApp(
+    db: FirebaseDatabase,
+    currentUid: String,
+    currentEmail: String,
+    notificationChatId: String?,
+    onNotificationChatOpened: () -> Unit,
+    onSignOut: () -> Unit
+) {
     val context = LocalContext.current
     var myRole by remember { mutableStateOf("user") }
     var activeChat by remember { mutableStateOf<ChatContact?>(null) }
@@ -217,6 +503,16 @@ fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: Strin
     var searchQuery by remember { mutableStateOf("") }
     val contacts = remember { mutableStateListOf<ChatContact>() }
     val blockedUsers = remember { mutableStateMapOf<String, String>() }
+    val onlineUsers = remember { mutableStateListOf<UserProfile>() }
+    var readReceiptsEnabled by remember { mutableStateOf(true) }
+
+    LaunchedEffect(currentUid, notificationChatId, contacts.toList()) {
+        val target = notificationChatId?.let { id -> contacts.firstOrNull { it.uid == id } }
+        if (target != null) {
+            activeChat = target
+            onNotificationChatOpened()
+        }
+    }
 
     LaunchedEffect(currentUid) {
         if (currentUid.isBlank()) return@LaunchedEffect
@@ -225,6 +521,9 @@ fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: Strin
         ref.child("uid").setValue(currentUid)
         ref.child("email").setValue(clean)
         ref.child("searchEmail").setValue(clean.lowercase())
+        ref.child("showOnline").get().addOnSuccessListener {
+            if (!it.exists()) ref.child("showOnline").setValue(true)
+        }
     }
 
     DisposableEffect(currentUid) {
@@ -241,6 +540,52 @@ fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: Strin
             override fun onCancelled(e: DatabaseError) {}
         }
         blockedRef.addValueEventListener(blockedListener)
+        val settingsRef = db.reference.child("user_private").child(currentUid).child("settings")
+        val settingsListener = object : ValueEventListener {
+            override fun onDataChange(s: DataSnapshot) {
+                if (!s.child("readReceipts").exists()) {
+                    settingsRef.child("readReceipts").setValue(true)
+                } else {
+                    readReceiptsEnabled = s.child("readReceipts").getValue(Boolean::class.java) ?: true
+                }
+            }
+            override fun onCancelled(e: DatabaseError) {
+                Toast.makeText(context, e.message, Toast.LENGTH_SHORT).show()
+            }
+        }
+        settingsRef.addValueEventListener(settingsListener)
+
+        val presenceRef = db.reference.child("users").child(currentUid)
+        val connectionRef = db.reference.child(".info").child("connected")
+        val connectionListener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                if (snapshot.getValue(Boolean::class.java) != true) return
+                val offlineState = mapOf<String, Any>(
+                    "online" to false,
+                    "lastSeen" to ServerValue.TIMESTAMP
+                )
+                presenceRef.onDisconnect().updateChildren(offlineState).addOnSuccessListener {
+                    presenceRef.updateChildren(
+                        mapOf("online" to true, "lastSeen" to ServerValue.TIMESTAMP)
+                    )
+                }.addOnFailureListener {
+                    Toast.makeText(context, it.localizedMessage ?: "Unable to update online status.", Toast.LENGTH_SHORT).show()
+                }
+            }
+            override fun onCancelled(e: DatabaseError) {
+                Toast.makeText(context, e.message, Toast.LENGTH_SHORT).show()
+            }
+        }
+        connectionRef.addValueEventListener(connectionListener)
+
+        FirebaseMessaging.getInstance().token
+            .addOnSuccessListener { token ->
+                db.reference.child("device_tokens").child(currentUid).child(token).setValue(true)
+            }
+            .addOnFailureListener {
+                Toast.makeText(context, it.localizedMessage ?: "Unable to register push notifications.", Toast.LENGTH_SHORT).show()
+            }
+
         val roleRef = db.reference.child("users").child(currentUid).child("role")
         val roleListener = object : ValueEventListener {
             override fun onDataChange(s: DataSnapshot) { s.getValue(String::class.java)?.let { if (it.isNotBlank()) myRole = it } }
@@ -264,10 +609,42 @@ fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: Strin
             override fun onCancelled(e: DatabaseError) {}
         }
         chatsRef.addValueEventListener(chatsListener)
+
+        val onlineRef = db.reference.child("users").orderByChild("online").equalTo(true).limitToFirst(50)
+        val onlineListener = object : ValueEventListener {
+            override fun onDataChange(s: DataSnapshot) {
+                val list = mutableListOf<UserProfile>()
+                for (entry in s.children) {
+                    val uid = entry.key ?: continue
+                    if (uid == currentUid) continue
+                    if (entry.child("showOnline").getValue(Boolean::class.java) == false) continue
+                    val userEmail = entry.child("email").getValue(String::class.java) ?: continue
+                    list.add(
+                        UserProfile(
+                            uid,
+                            userEmail,
+                            entry.child("role").getValue(String::class.java) ?: "user",
+                            entry.child("displayName").getValue(String::class.java).orEmpty(),
+                            entry.child("photoBase64").getValue(String::class.java)
+                        )
+                    )
+                }
+                onlineUsers.clear()
+                onlineUsers.addAll(list)
+            }
+            override fun onCancelled(e: DatabaseError) {
+                Toast.makeText(context, e.message, Toast.LENGTH_SHORT).show()
+            }
+        }
+        onlineRef.addValueEventListener(onlineListener)
         onDispose {
             blockedRef.removeEventListener(blockedListener)
+            settingsRef.removeEventListener(settingsListener)
+            connectionRef.removeEventListener(connectionListener)
+            presenceRef.child("online").setValue(false)
             roleRef.removeEventListener(roleListener)
             chatsRef.removeEventListener(chatsListener)
+            onlineRef.removeEventListener(onlineListener)
         }
     }
 
@@ -302,7 +679,7 @@ fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: Strin
     if (opened != null) {
         BackHandler { activeChat = null }
         DirectChatScreen(
-            db, currentUid, currentEmail, opened,
+            db, currentUid, currentEmail, opened, readReceiptsEnabled,
             onBack = { activeChat = null },
             onViewProfile = { if (!opened.isGroup) profileTarget = opened },
             onBlock = {
@@ -327,6 +704,7 @@ fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: Strin
     }
 
     val unblockedContacts = contacts.filter { it.isGroup || it.uid !in blockedUsers }
+    val visibleOnlineUsers = onlineUsers.filter { it.uid !in blockedUsers }
     val filtered = remember(unblockedContacts, searchQuery) {
         val q = searchQuery.trim().lowercase()
         if (q.isEmpty()) unblockedContacts
@@ -359,8 +737,29 @@ fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: Strin
 
         OutlinedTextField(value = searchQuery, onValueChange = { searchQuery = it }, placeholder = { Text("Search") }, singleLine = true, shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp))
 
+        if (visibleOnlineUsers.isNotEmpty()) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Online now", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                Spacer(Modifier.width(8.dp))
+                Text("${visibleOnlineUsers.size}", color = Color(0xFF22C55E), fontSize = 12.sp)
+            }
+            LazyRow(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(visibleOnlineUsers, key = { it.uid }) { user ->
+                    OnlineUserBadge(user) {
+                        profileTarget = ChatContact(user.uid, user.email, "Online")
+                    }
+                }
+            }
+        }
+
         if (filtered.isEmpty()) {
-            Column(Modifier.fillMaxSize().padding(32.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(Modifier.weight(1f).fillMaxWidth().padding(32.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(if (contacts.isEmpty()) "No people added yet" else "No matching chats", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(6.dp))
                 Text("Add someone or start a group conversation.", color = Color(0xFF9CA3AF), fontSize = 13.sp)
@@ -368,7 +767,7 @@ fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: Strin
                 Button(onClick = { showAddDialog = true }) { Text("+ Add People") }
             }
         } else {
-            LazyColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(filtered, key = { it.uid }) { contact ->
                     Card(colors = CardDefaults.cardColors(containerColor = Color.Transparent), shape = RoundedCornerShape(22.dp), modifier = Modifier.fillMaxWidth().liquidGlass().clickable { activeChat = contact }) {
                         Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -692,6 +1091,7 @@ fun DirectChatScreen(
     currentUid: String,
     currentEmail: String,
     otherUser: ChatContact,
+    readReceiptsEnabled: Boolean,
     onBack: () -> Unit,
     onViewProfile: () -> Unit,
     onBlock: () -> Unit
@@ -722,6 +1122,7 @@ fun DirectChatScreen(
                             "senderEmail" to currentEmail,
                             "text" to "",
                             "photoBase64" to photo,
+                            "recipientUids" to if (otherUser.isGroup) emptyMap<String, Boolean>() else mapOf(otherUser.uid to true),
                             "timestamp" to System.currentTimeMillis()
                         )
                     ).addOnSuccessListener {
@@ -750,8 +1151,16 @@ fun DirectChatScreen(
                     val tx = c.child("text").getValue(String::class.java) ?: ""
                     val ts = c.child("timestamp").getValue(Long::class.java) ?: 0L
                     val photo = c.child("photoBase64").getValue(String::class.java)
+                    val readBy = c.child("readBy").children.mapNotNull { it.key }.toSet()
                     if (tx.isNotBlank() || !photo.isNullOrBlank()) {
-                        list.add(DirectMessage(id, sUid, sEm, tx, ts, photo))
+                        list.add(DirectMessage(id, sUid, sEm, tx, ts, photo, readBy))
+                        if (
+                            readReceiptsEnabled &&
+                            sUid != currentUid &&
+                            !c.child("readBy").hasChild(currentUid)
+                        ) {
+                            ref.child(id).child("readBy").child(currentUid).setValue(ServerValue.TIMESTAMP)
+                        }
                     }
                 }
                 messages.clear(); messages.addAll(list)
@@ -841,6 +1250,19 @@ fun DirectChatScreen(
                                 }
                             }
                             if (msg.text.isNotBlank()) Text(msg.text, color = Color.White, fontSize = 15.sp)
+                            if (mine && readReceiptsEnabled) {
+                                val seen = if (otherUser.isGroup) {
+                                    msg.readBy.any { it != currentUid }
+                                } else {
+                                    otherUser.uid in msg.readBy
+                                }
+                                Text(
+                                    if (seen) "✓✓ Seen" else "✓✓",
+                                    color = if (seen) Color(0xFF67E8F9) else Color(0xFFDCE6FF),
+                                    fontSize = 10.sp,
+                                    modifier = Modifier.align(Alignment.End)
+                                )
+                            }
                         }
                     }
                 }
@@ -888,6 +1310,7 @@ fun DirectChatScreen(
                             "senderUid" to currentUid,
                             "senderEmail" to currentEmail,
                             "text" to clean,
+                            "recipientUids" to if (otherUser.isGroup) emptyMap<String, Boolean>() else mapOf(otherUser.uid to true),
                             "timestamp" to System.currentTimeMillis()
                         )
                     )
@@ -918,6 +1341,8 @@ private fun ProfileScreen(
     }
     var about by remember(profileUid) { mutableStateOf("") }
     var photoBase64 by remember(profileUid) { mutableStateOf<String?>(null) }
+    var showOnline by remember(profileUid) { mutableStateOf(true) }
+    var readReceipts by remember(currentUid) { mutableStateOf(true) }
     var saving by remember { mutableStateOf(false) }
     var processingPhoto by remember { mutableStateOf(false) }
     var feedback by remember { mutableStateOf("") }
@@ -925,8 +1350,11 @@ private fun ProfileScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val userRef = remember(db, profileUid) { db.reference.child("users").child(profileUid) }
+    val settingsRef = remember(db, currentUid) {
+        db.reference.child("user_private").child(currentUid).child("settings")
+    }
 
-    DisposableEffect(userRef) {
+    DisposableEffect(userRef, settingsRef, isOwner) {
         val listener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
                 snapshot.child("displayName").getValue(String::class.java)
@@ -934,6 +1362,7 @@ private fun ProfileScreen(
                     ?.let { displayName = it }
                 about = snapshot.child("about").getValue(String::class.java) ?: ""
                 photoBase64 = snapshot.child("photoBase64").getValue(String::class.java)
+                showOnline = snapshot.child("showOnline").getValue(Boolean::class.java) ?: true
             }
 
             override fun onCancelled(error: DatabaseError) {
@@ -942,7 +1371,24 @@ private fun ProfileScreen(
             }
         }
         userRef.addValueEventListener(listener)
-        onDispose { userRef.removeEventListener(listener) }
+        val settingsListener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                if (!snapshot.child("readReceipts").exists()) {
+                    settingsRef.child("readReceipts").setValue(true)
+                } else {
+                    readReceipts = snapshot.child("readReceipts").getValue(Boolean::class.java) ?: true
+                }
+            }
+            override fun onCancelled(error: DatabaseError) {
+                feedback = error.message
+                feedbackIsError = true
+            }
+        }
+        if (isOwner) settingsRef.addValueEventListener(settingsListener)
+        onDispose {
+            userRef.removeEventListener(listener)
+            if (isOwner) settingsRef.removeEventListener(settingsListener)
+        }
     }
 
     val avatar = remember(photoBase64) {
@@ -1097,6 +1543,44 @@ private fun ProfileScreen(
             modifier = Modifier.fillMaxWidth()
         ) {
             Text(if (saving) "Saving..." else "Save")
+        }
+        Spacer(Modifier.height(18.dp))
+        Text("Privacy & messages", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold, modifier = Modifier.align(Alignment.Start))
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Show when I'm online", color = Color.White, fontSize = 14.sp)
+                Text("Let other people see your online status.", color = Color(0xFF9CA3AF), fontSize = 11.sp)
+            }
+            Switch(
+                checked = showOnline,
+                onCheckedChange = { enabled ->
+                    val previous = showOnline
+                    showOnline = enabled
+                    userRef.child("showOnline").setValue(enabled).addOnFailureListener { error ->
+                        showOnline = previous
+                        feedback = error.localizedMessage ?: "Unable to update online visibility."
+                        feedbackIsError = true
+                    }
+                }
+            )
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Read receipts", color = Color.White, fontSize = 14.sp)
+                Text("Show a seen status when you read messages.", color = Color(0xFF9CA3AF), fontSize = 11.sp)
+            }
+            Switch(
+                checked = readReceipts,
+                onCheckedChange = { enabled ->
+                    val previous = readReceipts
+                    readReceipts = enabled
+                    settingsRef.child("readReceipts").setValue(enabled).addOnFailureListener { error ->
+                        readReceipts = previous
+                        feedback = error.localizedMessage ?: "Unable to update read receipt settings."
+                        feedbackIsError = true
+                    }
+                }
+            )
         }
         Spacer(Modifier.height(12.dp))
         Text("Blocked people", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold, modifier = Modifier.align(Alignment.Start))
