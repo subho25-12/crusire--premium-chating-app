@@ -25,21 +25,6 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.database.DataSnapshot
-import com.google.firebase.database.DatabaseError
-import com.google.firebase.database.FirebaseDatabase
-import com.google.firebase.database.ValueEventListener
-
-private const val DB_URL = "https://causeire-943c5-default-rtdb.asia-southeast1.firebasedatabase.app"
-private val BANNED_WORDS = listOf("spam", "scam", "hack", "abuse")
-
-data class UserProfile(val uid: String = "", val email: String = "", val role: String = "user")
-data class ChatContact(val uid: String = "", val email: String = "", val lastMessage: String = "")
-data class DirectMessage(val id: String = "", val senderUid: String = "", val senderEmail: String = "", val text: String = "", val timestamp: Long = 0L, val edited: Boolean = false)
-data class RuleViolation(val id: String = "", val actorEmail: String = "", val reason: String = "", val detail: String = "", val timestamp: Long = 0L)
-
-fun buildChatId(uid1: String, uid2: String): String = listOf(uid1, uid2).sorted().joinToString("_")
-
-class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val initError: String? = try {
@@ -49,35 +34,43 @@ class MainActivity : ComponentActivity() {
                     .setApplicationId("1:700387414919:android:21f284052de4d27f67b922")
                     .setApiKey("AIzaSyDXm7Uibbkyr9JnNntqJ1NYtOwM7vtAxiI")
                     .setDatabaseUrl(DB_URL)
+                    .build()
+                FirebaseApp.initializeApp(this, options)
+            }
+            null
+        } catch (t: Throwable) { "${t::class.java.simpleName}: ${t.message}" }
+        setContent {
+            MaterialTheme(
+                colorScheme = darkColorScheme(
+                    primary = Color(0xFF8B5CF6),
+                    background = Color(0xFF0B0D12),
+                    surface = Color(0xFF151922)
+                )
+            ) {
                 if (initError != null) {
                     Box(Modifier.fillMaxSize().background(Color(0xFF0B0D12)).padding(24.dp), contentAlignment = Alignment.Center) {
                         Text(initError, color = Color(0xFFF87171))
                     }
-                    return@MaterialTheme
-                }
-                val auth = remember { FirebaseAuth.getInstance() }
-                val db = remember { FirebaseDatabase.getInstance(DB_URL) }
-                var currentUser by remember { mutableStateOf(auth.currentUser) }
-                if (currentUser == null) {
-                    AuthScreen(auth, db) { currentUser = auth.currentUser }
                 } else {
-                    CrusireHomeApp(db, currentUser?.uid ?: "", currentUser?.email ?: "user") {
-                        auth.signOut()
-                        currentUser = null
+                    val auth = remember { FirebaseAuth.getInstance() }
+                    val db = remember { FirebaseDatabase.getInstance(DB_URL) }
+                    var currentUser by remember { mutableStateOf(auth.currentUser) }
+                    if (currentUser == null) {
+                        AuthScreen(auth, db) { currentUser = auth.currentUser }
+                    } else {
+                        CrusireHomeApp(db, currentUser?.uid ?: "", currentUser?.email ?: "user") {
+                            auth.signOut()
+                            currentUser = null
+                        }
                     }
                 }
             }
         }
     }
-}
-
-@Composable
-fun AuthScreen(auth: FirebaseAuth, db: FirebaseDatabase, onAuthSuccess: () -> Unit) {
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var statusText by remember { mutableStateOf("") }
     var isLoading by remember { mutableStateOf(false) }
-
     fun syncUser(uid: String, raw: String) {
         val clean = raw.trim()
         val ref = db.reference.child("users").child(uid)
