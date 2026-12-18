@@ -24,6 +24,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -67,7 +69,8 @@ private data class DirectMessage(
     val timestamp: Long,
     val mediaType: String = "",
     val mediaData: String = "",
-    val readBy: Map<String, Boolean> = emptyMap()
+    val readBy: Map<String, Boolean> = emptyMap(),
+    val edited: Boolean = false
 )
 private data class Story(
     val id: String,
@@ -109,15 +112,29 @@ class MainActivity : ComponentActivity() {
             null
         } catch (t: Throwable) { "${t::class.java.simpleName}: ${t.message}" }
         setContent {
+            val preferences = remember {
+                getSharedPreferences("crusire_preferences", MODE_PRIVATE)
+            }
+            var isDarkMode by remember {
+                mutableStateOf(preferences.getBoolean("dark_mode", true))
+            }
             MaterialTheme(
-                colorScheme = darkColorScheme(
-                    primary = Color(0xFF8B5CF6),
-                    background = Color(0xFF0B0D12),
-                    surface = Color(0xFF151922)
-                )
+                colorScheme = if (isDarkMode) {
+                    darkColorScheme(
+                        primary = Color(0xFF8B5CF6),
+                        background = Color(0xFF0B0D12),
+                        surface = Color(0xFF151922)
+                    )
+                } else {
+                    lightColorScheme(
+                        primary = Color(0xFF6D28D9),
+                        background = Color(0xFFF7F8FC),
+                        surface = Color.White
+                    )
+                }
             ) {
                 if (initError != null) {
-                    Box(Modifier.fillMaxSize().background(Color(0xFF0B0D12)).padding(24.dp), contentAlignment = Alignment.Center) {
+                    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).padding(24.dp), contentAlignment = Alignment.Center) {
                         Text(initError, color = Color(0xFFF87171))
                     }
                 } else {
@@ -127,7 +144,16 @@ class MainActivity : ComponentActivity() {
                     if (currentUser == null) {
                         AuthScreen(auth, db) { currentUser = auth.currentUser }
                     } else {
-                        CrusireHomeApp(db, currentUser?.uid ?: "", currentUser?.email ?: "user") {
+                        CrusireHomeApp(
+                            db,
+                            currentUser?.uid ?: "",
+                            currentUser?.email ?: "user",
+                            isDarkMode = isDarkMode,
+                            onDarkModeChange = { enabled ->
+                                isDarkMode = enabled
+                                preferences.edit().putBoolean("dark_mode", enabled).apply()
+                            }
+                        ) {
                             auth.signOut()
                             currentUser = null
                         }
@@ -140,25 +166,44 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun AuthScreen(auth: FirebaseAuth, db: FirebaseDatabase, onAuthSuccess: () -> Unit) {
+    var username by remember { mutableStateOf("") }
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
     var statusText by remember { mutableStateOf("") }
     var isLoading by remember { mutableStateOf(false) }
-    fun syncUser(uid: String, raw: String) {
+    fun syncUser(uid: String, raw: String, rawUsername: String) {
         val clean = raw.trim()
+        val cleanUsername = rawUsername.trim()
         val ref = db.reference.child("users").child(uid)
         ref.child("uid").setValue(uid)
         ref.child("email").setValue(clean)
         ref.child("searchEmail").setValue(clean.lowercase())
+        if (cleanUsername.isNotBlank()) {
+            ref.child("username").setValue(cleanUsername)
+            ref.child("displayName").setValue(cleanUsername)
+        }
         ref.child("role").get().addOnSuccessListener { if (!it.exists()) ref.child("role").setValue("user") }
     }
 
-    Column(Modifier.fillMaxSize().background(Color(0xFF0B0D12)).padding(24.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+    Column(
+        Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
+            .verticalScroll(rememberScrollState()).padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
         Text("CRUSIRE", color = Color(0xFF8B5CF6), fontSize = 32.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(6.dp))
-        Text("Sign in or create your account", color = Color(0xFF9CA3AF), fontSize = 14.sp)
+        Text("Sign in or create your account", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp)
         Spacer(Modifier.height(24.dp))
+        OutlinedTextField(
+            value = username,
+            onValueChange = { username = it },
+            label = { Text("Username (for new accounts)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(12.dp))
         OutlinedTextField(value = email, onValueChange = { email = it }, label = { Text("Email") }, singleLine = true, modifier = Modifier.fillMaxWidth())
         Spacer(Modifier.height(12.dp))
         OutlinedTextField(
@@ -179,15 +224,16 @@ private fun AuthScreen(auth: FirebaseAuth, db: FirebaseDatabase, onAuthSuccess: 
             if (email.isBlank() || password.length < 6) { statusText = "Enter valid email and 6+ char password."; return@Button }
             isLoading = true; statusText = ""
             auth.signInWithEmailAndPassword(email.trim(), password)
-                .addOnSuccessListener { res -> res.user?.uid?.let { syncUser(it, email) }; isLoading = false; onAuthSuccess() }
+                .addOnSuccessListener { res -> res.user?.uid?.let { syncUser(it, email, username) }; isLoading = false; onAuthSuccess() }
                 .addOnFailureListener { isLoading = false; statusText = it.localizedMessage ?: "Sign in failed" }
         }, enabled = !isLoading, modifier = Modifier.fillMaxWidth()) { Text("Sign In") }
         Spacer(Modifier.height(10.dp))
         OutlinedButton(onClick = {
             if (email.isBlank() || password.length < 6) { statusText = "Enter valid email and 6+ char password."; return@OutlinedButton }
+            if (username.isBlank()) { statusText = "Choose a username for your new account."; return@OutlinedButton }
             isLoading = true; statusText = ""
             auth.createUserWithEmailAndPassword(email.trim(), password)
-                .addOnSuccessListener { res -> res.user?.uid?.let { syncUser(it, email) }; isLoading = false; onAuthSuccess() }
+                .addOnSuccessListener { res -> res.user?.uid?.let { syncUser(it, email, username) }; isLoading = false; onAuthSuccess() }
                 .addOnFailureListener { isLoading = false; statusText = it.localizedMessage ?: "Sign up failed" }
         }, enabled = !isLoading, modifier = Modifier.fillMaxWidth()) { Text("Create Account") }
         if (statusText.isNotEmpty()) { Spacer(Modifier.height(14.dp)); Text(statusText, color = Color(0xFFF87171), fontSize = 13.sp) }
@@ -195,7 +241,13 @@ private fun AuthScreen(auth: FirebaseAuth, db: FirebaseDatabase, onAuthSuccess: 
 }
 
 @Composable
-private fun SettingsScreen(db: FirebaseDatabase, currentUid: String, onBack: () -> Unit) {
+private fun SettingsScreen(
+    db: FirebaseDatabase,
+    currentUid: String,
+    isDarkMode: Boolean,
+    onDarkModeChange: (Boolean) -> Unit,
+    onBack: () -> Unit
+) {
     val settingsRef = remember(db, currentUid) {
         db.reference.child("users").child(currentUid).child("settings")
     }
@@ -224,10 +276,13 @@ private fun SettingsScreen(db: FirebaseDatabase, currentUid: String, onBack: () 
             .addOnFailureListener { error = it.localizedMessage ?: "Unable to save setting." }
     }
 
-    Column(Modifier.fillMaxSize().background(Color(0xFF0B0D12)).padding(20.dp)) {
+    Column(
+        Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
+            .verticalScroll(rememberScrollState()).padding(20.dp)
+    ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("← Back", color = Color(0xFFA78BFA), fontWeight = FontWeight.Bold) }
-            Text("Settings", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Text("Settings", color = MaterialTheme.colorScheme.onBackground, fontSize = 20.sp, fontWeight = FontWeight.Bold)
         }
         Spacer(Modifier.height(18.dp))
         Text("Privacy & sharing", color = Color(0xFFA78BFA), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
@@ -247,6 +302,9 @@ private fun SettingsScreen(db: FirebaseDatabase, currentUid: String, onBack: () 
             onlineStatusEnabled = it
             saveSetting("onlineStatus", it)
         }
+        Spacer(Modifier.height(12.dp))
+        Text("Appearance", color = Color(0xFFA78BFA), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+        SettingRow("Dark theme", "Use a dark color scheme", isDarkMode, onDarkModeChange)
         if (error.isNotBlank()) {
             Spacer(Modifier.height(12.dp))
             Text(error, color = Color(0xFFF87171), fontSize = 13.sp)
@@ -261,8 +319,8 @@ private fun SettingRow(title: String, description: String, enabled: Boolean, onC
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(Modifier.weight(1f)) {
-            Text(title, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-            Text(description, color = Color(0xFF9CA3AF), fontSize = 12.sp)
+            Text(title, color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+            Text(description, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
         }
         Switch(checked = enabled, onCheckedChange = onChange)
     }
@@ -277,7 +335,22 @@ private fun StoriesScreen(db: FirebaseDatabase, currentUid: String, currentEmail
     var feedback by remember { mutableStateOf("") }
     var saving by remember { mutableStateOf(false) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var currentUsername by remember { mutableStateOf("") }
     val storiesRef = remember(db) { db.reference.child("stories") }
+    val userRef = remember(db, currentUid) { db.reference.child("users").child(currentUid) }
+
+    DisposableEffect(userRef) {
+        val listener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                currentUsername = snapshot.child("username").getValue(String::class.java)
+                    ?: snapshot.child("displayName").getValue(String::class.java)
+                    ?: ""
+            }
+            override fun onCancelled(error: DatabaseError) { feedback = error.message }
+        }
+        userRef.addValueEventListener(listener)
+        onDispose { userRef.removeEventListener(listener) }
+    }
 
     LaunchedEffect(Unit) {
         while (true) {
@@ -350,12 +423,12 @@ private fun StoriesScreen(db: FirebaseDatabase, currentUid: String, currentEmail
         }
     }
 
-    Column(Modifier.fillMaxSize().background(Color(0xFF0B0D12)).padding(16.dp)) {
+    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).padding(16.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("← Back", color = Color(0xFFA78BFA), fontWeight = FontWeight.Bold) }
-            Text("Stories", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Text("Stories", color = MaterialTheme.colorScheme.onBackground, fontSize = 20.sp, fontWeight = FontWeight.Bold)
         }
-        Text("Stories are visible to everyone and expire after 12 hours.", color = Color(0xFF9CA3AF), fontSize = 13.sp)
+        Text("Stories are visible to everyone and expire after 12 hours.", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
         Spacer(Modifier.height(12.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = { imagePicker.launch("image/*") }) { Text("Add photo") }
@@ -371,7 +444,7 @@ private fun StoriesScreen(db: FirebaseDatabase, currentUid: String, currentEmail
                     val createdAt = System.currentTimeMillis()
                     storiesRef.child(currentUid).push().setValue(
                         mapOf(
-                            "ownerName" to currentEmail.substringBefore('@'),
+                            "ownerName" to currentUsername.ifBlank { currentEmail.substringBefore('@') },
                             "mediaType" to media.first,
                             "mediaData" to media.second,
                             "createdAt" to createdAt,
@@ -393,8 +466,8 @@ private fun StoriesScreen(db: FirebaseDatabase, currentUid: String, currentEmail
             Text(feedback, color = if (feedback.contains("Unable")) Color(0xFFF87171) else Color(0xFFA78BFA), fontSize = 12.sp)
         }
         Spacer(Modifier.height(18.dp))
-        Text("Recent stories", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-        LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("Recent stories", color = MaterialTheme.colorScheme.onBackground, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             items(stories.filter { it.expiresAt > now }, key = { "${it.ownerUid}_${it.id}" }) { story ->
                 StoryCard(story, context)
             }
@@ -405,13 +478,13 @@ private fun StoriesScreen(db: FirebaseDatabase, currentUid: String, currentEmail
 @Composable
 private fun StoryCard(story: Story, context: Context) {
     Card(
-        colors = CardDefaults.cardColors(containerColor = Color(0xFF191E2B)),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         shape = RoundedCornerShape(14.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(Modifier.padding(12.dp)) {
-            Text(story.ownerName, color = Color.White, fontWeight = FontWeight.SemiBold)
-            Text("Expires in ${((story.expiresAt - System.currentTimeMillis()).coerceAtLeast(0) / 3_600_000L)}h", color = Color(0xFF9CA3AF), fontSize = 11.sp)
+            Text(story.ownerName, color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.SemiBold)
+            Text("Expires in ${((story.expiresAt - System.currentTimeMillis()).coerceAtLeast(0) / 3_600_000L)}h", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
             Spacer(Modifier.height(8.dp))
             if (story.mediaType == "image") {
                 Base64Photo(story.mediaData, Modifier.fillMaxWidth().heightIn(max = 320.dp))
@@ -482,7 +555,14 @@ private fun openVideo(context: Context, encoded: String) {
 }
 
 @Composable
-fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: String, onSignOut: () -> Unit) {
+fun CrusireHomeApp(
+    db: FirebaseDatabase,
+    currentUid: String,
+    currentEmail: String,
+    isDarkMode: Boolean,
+    onDarkModeChange: (Boolean) -> Unit,
+    onSignOut: () -> Unit
+) {
     var myRole by remember { mutableStateOf("user") }
     var activeChat by remember { mutableStateOf<ChatContact?>(null) }
     var showAdminScreen by remember { mutableStateOf(false) }
@@ -610,7 +690,7 @@ fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: Strin
 
     if (showSettingsScreen) {
         BackHandler { showSettingsScreen = false }
-        SettingsScreen(db, currentUid) { showSettingsScreen = false }
+        SettingsScreen(db, currentUid, isDarkMode, onDarkModeChange) { showSettingsScreen = false }
         return
     }
 
@@ -633,12 +713,12 @@ fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: Strin
         else contacts.filter { it.email.lowercase().contains(q) || it.lastMessage.lowercase().contains(q) }
     }
 
-    Box(Modifier.fillMaxSize().background(Color(0xFF0B0D12))) {
+    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
       Column(Modifier.fillMaxSize().padding(start = 56.dp)) {
-        Row(Modifier.fillMaxWidth().background(Color(0xFF151922)).padding(horizontal = 12.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+        Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal = 12.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
             Column(Modifier.weight(1f)) {
                 Text("CRUSIRE", color = Color(0xFF8B5CF6), fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                Text("$currentEmail • $myRole", color = Color(0xFF9CA3AF), fontSize = 11.sp, maxLines = 1)
+                Text("$currentEmail • $myRole", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp, maxLines = 1)
             }
             // Secret Admin Button
             if (myRole == "admin") {
@@ -660,27 +740,27 @@ fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: Strin
         OutlinedTextField(value = searchQuery, onValueChange = { searchQuery = it }, placeholder = { Text("Search people or chats...") }, singleLine = true, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp))
 
         if (filtered.isEmpty()) {
-            Column(Modifier.fillMaxSize().padding(32.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(if (contacts.isEmpty()) "No people added yet" else "No matching chats", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Column(Modifier.weight(1f).fillMaxWidth().padding(32.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(if (contacts.isEmpty()) "No people added yet" else "No matching chats", color = MaterialTheme.colorScheme.onBackground, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(6.dp))
-                Text("Tap + Add to search by email and start a private chat.", color = Color(0xFF9CA3AF), fontSize = 13.sp)
+                Text("Tap + Add to search by email and start a private chat.", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 Spacer(Modifier.height(16.dp))
                 Button(onClick = { showAddDialog = true }) { Text("+ Add People") }
             }
         } else {
-            LazyColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(filtered, key = { it.uid }) { contact ->
-                    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF151922)), shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth().clickable { activeChat = contact }) {
+                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth().clickable { activeChat = contact }) {
                         Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                             Box(Modifier.size(42.dp).clip(CircleShape).background(Color(0xFF8B5CF6)), contentAlignment = Alignment.Center) {
                                 Text(contact.email.firstOrNull()?.uppercase() ?: "?", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                             }
                             Spacer(Modifier.width(12.dp))
                             Column(Modifier.weight(1f)) {
-                                Text(contact.email, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                                Text(contact.email, color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                                 Text(
                                     if (contact.uid in onlineUsers) "Online · ${contact.lastMessage}" else contact.lastMessage,
-                                    color = if (contact.uid in onlineUsers) Color(0xFF86EFAC) else Color(0xFF9CA3AF),
+                                    color = if (contact.uid in onlineUsers) Color(0xFF16A34A) else MaterialTheme.colorScheme.onSurfaceVariant,
                                     fontSize = 12.sp,
                                     maxLines = 1
                                 )
@@ -697,21 +777,21 @@ fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: Strin
             .align(Alignment.CenterStart)
             .fillMaxHeight()
             .width(if (sidebarExpanded) 196.dp else 56.dp)
-            .background(Color(0xCC202838), RoundedCornerShape(topEnd = 18.dp, bottomEnd = 18.dp))
+            .background(if (isDarkMode) Color(0xCC202838) else Color(0xE6FFFFFF), RoundedCornerShape(topEnd = 18.dp, bottomEnd = 18.dp))
             .border(1.dp, Color(0x66D9E7FF), RoundedCornerShape(topEnd = 18.dp, bottomEnd = 18.dp))
             .padding(horizontal = 4.dp, vertical = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         TextButton(onClick = { sidebarExpanded = !sidebarExpanded }) {
-            Text(if (sidebarExpanded) "‹" else "☰", color = Color.White, fontSize = 21.sp)
+            Text(if (sidebarExpanded) "‹" else "☰", color = MaterialTheme.colorScheme.onSurface, fontSize = 21.sp)
         }
         if (sidebarExpanded) {
             Text("CRUSIRE", color = Color(0xFFA78BFA), fontWeight = FontWeight.Bold, fontSize = 16.sp)
             Spacer(Modifier.height(18.dp))
-            TextButton(onClick = { sidebarExpanded = false }) { Text("Chats", color = Color.White) }
-            TextButton(onClick = { sidebarExpanded = false; showProfileScreen = true }) { Text("Profile", color = Color.White) }
-            TextButton(onClick = { sidebarExpanded = false; showStoriesScreen = true }) { Text("Stories", color = Color.White) }
-            TextButton(onClick = { sidebarExpanded = false; showSettingsScreen = true }) { Text("Settings", color = Color.White) }
+            TextButton(onClick = { sidebarExpanded = false }) { Text("Chats", color = MaterialTheme.colorScheme.onSurface) }
+            TextButton(onClick = { sidebarExpanded = false; showProfileScreen = true }) { Text("Profile", color = MaterialTheme.colorScheme.onSurface) }
+            TextButton(onClick = { sidebarExpanded = false; showStoriesScreen = true }) { Text("Stories", color = MaterialTheme.colorScheme.onSurface) }
+            TextButton(onClick = { sidebarExpanded = false; showSettingsScreen = true }) { Text("Settings", color = MaterialTheme.colorScheme.onSurface) }
         }
     }
     }
@@ -765,31 +845,31 @@ fun AdminScreen(db: FirebaseDatabase, onBack: () -> Unit) {
         onDispose { usersRef.removeEventListener(usersListener); violRef.removeEventListener(violListener) }
     }
 
-    Column(Modifier.fillMaxSize().background(Color(0xFF0B0D12))) {
-        Row(Modifier.fillMaxWidth().background(Color(0xFF151922)).padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("← Back", color = Color(0xFF8B5CF6), fontWeight = FontWeight.Bold) }
-            Text("Admin Monitor", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            Text("Admin Monitor", color = MaterialTheme.colorScheme.onSurface, fontSize = 18.sp, fontWeight = FontWeight.Bold)
         }
-        LazyColumn(Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             item { Text("Rule Violations (${violations.size})", color = Color(0xFFF87171), fontSize = 16.sp, fontWeight = FontWeight.Bold) }
             if (violations.isEmpty()) {
-                item { Text("No rule violations detected yet.", color = Color(0xFF9CA3AF), fontSize = 13.sp) }
+                item { Text("No rule violations detected yet.", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp) }
             } else {
                 items(violations, key = { it.id }) { v ->
-                    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF151922)), modifier = Modifier.fillMaxWidth()) {
+                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), modifier = Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(12.dp)) {
                             Text(v.reason, color = Color(0xFFF87171), fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                            Text("User: ${v.actorEmail}", color = Color.White, fontSize = 13.sp)
-                            Text("Message: ${v.detail}", color = Color(0xFF9CA3AF), fontSize = 12.sp)
+                            Text("User: ${v.actorEmail}", color = MaterialTheme.colorScheme.onSurface, fontSize = 13.sp)
+                            Text("Message: ${v.detail}", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
                         }
                     }
                 }
             }
             item { Spacer(Modifier.height(10.dp)); Text("All Users (${users.size})", color = Color(0xFFA78BFA), fontSize = 16.sp, fontWeight = FontWeight.Bold) }
             items(users, key = { it.uid }) { u ->
-                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF151922)), modifier = Modifier.fillMaxWidth()) {
+                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), modifier = Modifier.fillMaxWidth()) {
                     Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text(u.email, color = Color.White, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                        Text(u.email, color = MaterialTheme.colorScheme.onSurface, fontSize = 13.sp, modifier = Modifier.weight(1f))
                         Text(u.role, color = Color(0xFFA78BFA), fontSize = 12.sp)
                     }
                 }
@@ -826,19 +906,19 @@ fun AddPersonDialog(db: FirebaseDatabase, currentUid: String, currentEmail: Stri
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = Color(0xFF151922),
-        title = { Text("Add People to Chat", color = Color.White, fontWeight = FontWeight.Bold) },
+        containerColor = MaterialTheme.colorScheme.surface,
+        title = { Text("Add People to Chat", color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold) },
         text = {
             Column(Modifier.fillMaxWidth()) {
                 OutlinedTextField(value = query, onValueChange = { query = it; searchUsers(it) }, placeholder = { Text("Search by email...") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 Spacer(Modifier.height(10.dp))
                 if (searching) Text("Searching...", color = Color(0xFFA78BFA), fontSize = 13.sp)
-                else if (status.isNotEmpty()) Text(status, color = Color(0xFF9CA3AF), fontSize = 13.sp)
+                else if (status.isNotEmpty()) Text(status, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 LazyColumn(Modifier.fillMaxWidth().heightIn(max = 220.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(results, key = { it.uid }) { user ->
-                        Row(Modifier.fillMaxWidth().background(Color(0xFF0B0D12), RoundedCornerShape(10.dp)).padding(10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                        Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background, RoundedCornerShape(10.dp)).padding(10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                             Column(Modifier.weight(1f)) {
-                                Text(user.email, color = Color.White, fontSize = 13.sp)
+                                Text(user.email, color = MaterialTheme.colorScheme.onSurface, fontSize = 13.sp)
                                 Text(user.role, color = Color(0xFFA78BFA), fontSize = 11.sp)
                             }
                             Button(onClick = {
@@ -859,6 +939,9 @@ fun AddPersonDialog(db: FirebaseDatabase, currentUid: String, currentEmail: Stri
 fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: String, otherUser: ChatContact, onBack: () -> Unit) {
     val chatId = remember(currentUid, otherUser.uid) { buildChatId(currentUid, otherUser.uid) }
     var draft by remember { mutableStateOf("") }
+    var editingMessageId by remember { mutableStateOf<String?>(null) }
+    var actionMenuMessageId by remember { mutableStateOf<String?>(null) }
+    var pendingDeleteMessage by remember { mutableStateOf<DirectMessage?>(null) }
     var showSearch by remember { mutableStateOf(false) }
     var msgQuery by remember { mutableStateOf("") }
     var photosEnabled by remember { mutableStateOf(true) }
@@ -957,11 +1040,12 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
                     val mediaType = c.child("mediaType").getValue(String::class.java) ?: ""
                     val mediaData = c.child("mediaData").getValue(String::class.java) ?: ""
                     val readBy = c.child("readBy").children.associate { it.key.orEmpty() to (it.getValue(Boolean::class.java) ?: false) }
+                    val edited = c.child("edited").getValue(Boolean::class.java) ?: false
                     if (sUid != currentUid && readReceiptsEnabled && readBy[currentUid] != true) {
                         c.ref.child("readBy").child(currentUid).setValue(true)
                     }
                     if (tx.isNotBlank() || mediaData.isNotBlank()) {
-                        list.add(DirectMessage(id, sUid, sEm, tx, ts, mediaType, mediaData, readBy))
+                        list.add(DirectMessage(id, sUid, sEm, tx, ts, mediaType, mediaData, readBy, edited))
                     }
                 }
                 messages.clear(); messages.addAll(list)
@@ -975,11 +1059,11 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
     val q = if (showSearch) msgQuery.trim().lowercase() else ""
     val visible = if (q.isEmpty()) messages.toList() else messages.filter { it.text.lowercase().contains(q) }
 
-    Column(Modifier.fillMaxSize().background(Color(0xFF0B0D12))) {
-        Row(Modifier.fillMaxWidth().background(Color(0xFF151922)).padding(horizontal = 12.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal = 12.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                 TextButton(onClick = onBack) { Text("<- Back", color = Color(0xFF8B5CF6), fontWeight = FontWeight.Bold) }
-                Text(otherUser.email, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                Text(otherUser.email, color = MaterialTheme.colorScheme.onSurface, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
             }
             TextButton(onClick = { showSearch = !showSearch; if (!showSearch) msgQuery = "" }) {
                 Text(if (showSearch) "Done" else "Search", color = Color(0xFFA78BFA), fontSize = 13.sp)
@@ -992,16 +1076,51 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
             items(visible, key = { it.id }) { msg ->
                 val mine = msg.senderUid == currentUid
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = if (mine) Arrangement.End else Arrangement.Start) {
-                    Card(colors = CardDefaults.cardColors(containerColor = if (mine) Color(0xFF8B5CF6) else Color(0xFF151922)), shape = RoundedCornerShape(14.dp)) {
+                    Card(colors = CardDefaults.cardColors(containerColor = if (mine) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface), shape = RoundedCornerShape(14.dp)) {
                     Column(Modifier.padding(12.dp)) {
                         when (msg.mediaType) {
                             "image" -> if (photosEnabled) Base64Photo(msg.mediaData, Modifier.widthIn(max = 240.dp).heightIn(max = 280.dp))
-                                else Text("Photo sharing is disabled.", color = Color.White, fontSize = 12.sp)
+                                else Text("Photo sharing is disabled.", color = if (mine) Color.White else MaterialTheme.colorScheme.onSurface, fontSize = 12.sp)
                             "video" -> if (videosEnabled) TextButton(onClick = { openVideo(context, msg.mediaData) }) {
-                                Text("▶ Video attachment", color = Color.White)
-                            } else Text("Video sharing is disabled.", color = Color.White, fontSize = 12.sp)
+                                Text("▶ Video attachment", color = if (mine) Color.White else MaterialTheme.colorScheme.primary)
+                            } else Text("Video sharing is disabled.", color = if (mine) Color.White else MaterialTheme.colorScheme.onSurface, fontSize = 12.sp)
                         }
-                        if (msg.text.isNotBlank()) Text(msg.text, color = Color.White, fontSize = 15.sp)
+                        if (msg.text.isNotBlank()) {
+                            Text(msg.text, color = if (mine) Color.White else MaterialTheme.colorScheme.onSurface, fontSize = 15.sp)
+                            if (msg.edited) {
+                                Text("Edited", color = if (mine) Color(0xFFD8CCFF) else MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 10.sp)
+                            }
+                            if (mine) {
+                                Box {
+                                    TextButton(
+                                        onClick = { actionMenuMessageId = msg.id },
+                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                    ) {
+                                        Text("•••", color = if (mine) Color.White else MaterialTheme.colorScheme.onSurface, fontSize = 12.sp)
+                                    }
+                                    DropdownMenu(
+                                        expanded = actionMenuMessageId == msg.id,
+                                        onDismissRequest = { actionMenuMessageId = null }
+                                    ) {
+                                        DropdownMenuItem(
+                                            text = { Text("Edit") },
+                                            onClick = {
+                                                draft = msg.text
+                                                editingMessageId = msg.id
+                                                actionMenuMessageId = null
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Delete") },
+                                            onClick = {
+                                                pendingDeleteMessage = msg
+                                                actionMenuMessageId = null
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
                         if (mine && readReceiptsEnabled) {
                             Text(
                                 if (msg.readBy[otherUser.uid] == true) "Read" else "Sent",
@@ -1017,7 +1136,7 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Color(0xFF151922))
+                .background(MaterialTheme.colorScheme.surface)
                 .padding(10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -1027,17 +1146,42 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
             if (videosEnabled) {
                 TextButton(onClick = { videoPicker.launch("video/*") }, enabled = !mediaBusy) { Text("Video", color = Color(0xFFA78BFA), fontSize = 11.sp) }
             }
+            if (editingMessageId != null) {
+                TextButton(onClick = { editingMessageId = null; draft = "" }) {
+                    Text("Cancel", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
+                }
+            }
             OutlinedTextField(
                 value = draft,
                 onValueChange = { draft = it },
-                placeholder = { Text("Message") },
+                placeholder = { Text(if (editingMessageId == null) "Message" else "Edit message") },
                 singleLine = true,
                 modifier = Modifier.weight(1f)
             )
             Spacer(Modifier.width(8.dp))
             Button(onClick = {
                 val clean = draft.trim()
-                if (clean.isNotEmpty() && currentUid.isNotBlank() && otherUser.uid.isNotBlank()) {
+                val messageBeingEdited = editingMessageId
+                if (messageBeingEdited != null) {
+                    if (clean.isEmpty()) {
+                        mediaFeedback = "Message cannot be empty."
+                    } else {
+                        db.reference.child("direct_messages").child(chatId).child(messageBeingEdited)
+                            .updateChildren(mapOf("text" to clean, "edited" to true, "timestamp" to System.currentTimeMillis()))
+                            .addOnSuccessListener {
+                                db.reference.child("user_chats").child(currentUid).child(otherUser.uid).child("lastMessage")
+                                    .setValue("Message updated")
+                                db.reference.child("user_chats").child(otherUser.uid).child(currentUid).child("lastMessage")
+                                    .setValue("Message updated")
+                                editingMessageId = null
+                                draft = ""
+                                mediaFeedback = ""
+                            }
+                            .addOnFailureListener {
+                                mediaFeedback = it.localizedMessage ?: "Unable to edit message."
+                            }
+                    }
+                } else if (clean.isNotEmpty() && currentUid.isNotBlank() && otherUser.uid.isNotBlank()) {
                     val matchedWord = BANNED_WORDS.firstOrNull { clean.lowercase().contains(it) }
                     if (matchedWord != null) {
                         db.reference.child("rule_violations").push().setValue(
@@ -1063,12 +1207,42 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
                     draft = ""
                 }
             }) {
-                Text("Send")
+                Text(if (editingMessageId == null) "Send" else "Save")
             }
         }
         if (mediaFeedback.isNotBlank()) {
             Text(mediaFeedback, color = Color(0xFFF87171), fontSize = 12.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
         }
+    }
+    pendingDeleteMessage?.let { message ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteMessage = null },
+            title = { Text("Delete message?") },
+            text = { Text("This text message will be removed for both people in this chat.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    db.reference.child("direct_messages").child(chatId).child(message.id).removeValue()
+                        .addOnSuccessListener {
+                            db.reference.child("user_chats").child(currentUid).child(otherUser.uid).child("lastMessage")
+                                .setValue("Message deleted")
+                            db.reference.child("user_chats").child(otherUser.uid).child(currentUid).child("lastMessage")
+                                .setValue("Message deleted")
+                            pendingDeleteMessage = null
+                            if (editingMessageId == message.id) {
+                                editingMessageId = null
+                                draft = ""
+                            }
+                        }
+                        .addOnFailureListener {
+                            mediaFeedback = it.localizedMessage ?: "Unable to delete message."
+                            pendingDeleteMessage = null
+                        }
+                }) { Text("Delete", color = Color(0xFFDC2626)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteMessage = null }) { Text("Cancel") }
+            }
+        )
     }
 }
 
@@ -1095,7 +1269,8 @@ private fun ProfileScreen(
     DisposableEffect(userRef) {
         val listener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
-                snapshot.child("displayName").getValue(String::class.java)
+                (snapshot.child("username").getValue(String::class.java)
+                    ?: snapshot.child("displayName").getValue(String::class.java))
                     ?.takeIf { it.isNotBlank() }
                     ?.let { displayName = it }
                 photoBase64 = snapshot.child("photoBase64").getValue(String::class.java)
@@ -1149,7 +1324,8 @@ private fun ProfileScreen(
     Column(
         Modifier
             .fillMaxSize()
-            .background(Color(0xFF0B0D12))
+            .background(MaterialTheme.colorScheme.background)
+            .verticalScroll(rememberScrollState())
             .padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -1157,7 +1333,7 @@ private fun ProfileScreen(
             TextButton(onClick = onBack) {
                 Text("<- Back", color = Color(0xFFA78BFA), fontWeight = FontWeight.Bold)
             }
-            Text("Profile", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Text("Profile", color = MaterialTheme.colorScheme.onBackground, fontSize = 20.sp, fontWeight = FontWeight.Bold)
         }
         Spacer(Modifier.height(24.dp))
         Box(
@@ -1193,17 +1369,17 @@ private fun ProfileScreen(
                     .align(Alignment.BottomEnd)
                     .size(34.dp)
                     .clip(CircleShape)
-                    .background(Color(0xFF151922))
-                    .border(2.dp, Color(0xFF0B0D12), CircleShape),
+                    .background(MaterialTheme.colorScheme.surface)
+                    .border(2.dp, MaterialTheme.colorScheme.background, CircleShape),
                 contentAlignment = Alignment.Center
             ) {
-                Text("Edit", color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                Text("Edit", color = MaterialTheme.colorScheme.onSurface, fontSize = 9.sp, fontWeight = FontWeight.Bold)
             }
         }
         Spacer(Modifier.height(12.dp))
         Text(
             if (processingPhoto) "Loading photo..." else "Tap the avatar to change your photo",
-            color = Color(0xFF9CA3AF),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
             fontSize = 13.sp
         )
         Spacer(Modifier.height(24.dp))
@@ -1217,7 +1393,7 @@ private fun ProfileScreen(
                 displayName = it
                 feedback = ""
             },
-            label = { Text("Display name") },
+            label = { Text("Username") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
         )
@@ -1238,7 +1414,11 @@ private fun ProfileScreen(
                 saving = true
                 feedback = ""
                 userRef.updateChildren(
-                    mapOf("displayName" to trimmedName, "photoBase64" to photoBase64)
+                    mapOf(
+                        "username" to trimmedName,
+                        "displayName" to trimmedName,
+                        "photoBase64" to photoBase64
+                    )
                 ).addOnSuccessListener {
                     displayName = trimmedName
                     feedback = "Profile saved."
