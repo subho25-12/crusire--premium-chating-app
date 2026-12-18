@@ -472,7 +472,6 @@ fun AdminScreen(db: FirebaseDatabase, onBack: () -> Unit) {
     }
 }
 
-@Composable
 private fun sendMessageRequest(db: FirebaseDatabase, senderUid: String, recipientUid: String) {
     db.reference.child("public_profiles").child(senderUid).child("username").get()
         .addOnSuccessListener { snapshot ->
