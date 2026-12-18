@@ -1,11 +1,14 @@
 package com.crusire.app
 
 import android.content.ContentResolver
+import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
 import android.util.Base64
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -32,8 +35,10 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
 import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
 import com.google.firebase.auth.FirebaseAuth
@@ -42,8 +47,11 @@ import com.google.firebase.database.DatabaseError
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.ValueEventListener
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -56,7 +64,19 @@ private data class DirectMessage(
     val senderUid: String,
     val senderEmail: String,
     val text: String,
-    val timestamp: Long
+    val timestamp: Long,
+    val mediaType: String = "",
+    val mediaData: String = "",
+    val readBy: Map<String, Boolean> = emptyMap()
+)
+private data class Story(
+    val id: String,
+    val ownerUid: String,
+    val ownerName: String,
+    val mediaType: String,
+    val mediaData: String,
+    val createdAt: Long,
+    val expiresAt: Long
 )
 private data class UserProfile(val uid: String, val email: String, val role: String)
 private data class RuleViolation(
@@ -66,6 +86,9 @@ private data class RuleViolation(
     val detail: String,
     val timestamp: Long
 )
+
+private const val STORY_LIFETIME_MS = 12 * 60 * 60 * 1000L
+private const val MAX_MEDIA_BYTES = 5 * 1024 * 1024
 
 private fun buildChatId(first: String, second: String): String =
     listOf(first, second).sorted().joinToString("_")
@@ -119,6 +142,7 @@ class MainActivity : ComponentActivity() {
 private fun AuthScreen(auth: FirebaseAuth, db: FirebaseDatabase, onAuthSuccess: () -> Unit) {
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
+    var passwordVisible by remember { mutableStateOf(false) }
     var statusText by remember { mutableStateOf("") }
     var isLoading by remember { mutableStateOf(false) }
     fun syncUser(uid: String, raw: String) {
@@ -137,7 +161,19 @@ private fun AuthScreen(auth: FirebaseAuth, db: FirebaseDatabase, onAuthSuccess: 
         Spacer(Modifier.height(24.dp))
         OutlinedTextField(value = email, onValueChange = { email = it }, label = { Text("Email") }, singleLine = true, modifier = Modifier.fillMaxWidth())
         Spacer(Modifier.height(12.dp))
-        OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Password (6+ chars)") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(
+            value = password,
+            onValueChange = { password = it },
+            label = { Text("Password (6+ chars)") },
+            singleLine = true,
+            visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+            trailingIcon = {
+                TextButton(onClick = { passwordVisible = !passwordVisible }) {
+                    Text(if (passwordVisible) "Hide" else "Show", color = Color(0xFFA78BFA))
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
+        )
         Spacer(Modifier.height(20.dp))
         Button(onClick = {
             if (email.isBlank() || password.length < 6) { statusText = "Enter valid email and 6+ char password."; return@Button }
@@ -157,15 +193,322 @@ private fun AuthScreen(auth: FirebaseAuth, db: FirebaseDatabase, onAuthSuccess: 
         if (statusText.isNotEmpty()) { Spacer(Modifier.height(14.dp)); Text(statusText, color = Color(0xFFF87171), fontSize = 13.sp) }
     }
 }
+
+@Composable
+private fun SettingsScreen(db: FirebaseDatabase, currentUid: String, onBack: () -> Unit) {
+    val settingsRef = remember(db, currentUid) {
+        db.reference.child("users").child(currentUid).child("settings")
+    }
+    var photosEnabled by remember { mutableStateOf(true) }
+    var videosEnabled by remember { mutableStateOf(true) }
+    var readReceiptsEnabled by remember { mutableStateOf(true) }
+    var onlineStatusEnabled by remember { mutableStateOf(true) }
+    var error by remember { mutableStateOf("") }
+
+    DisposableEffect(settingsRef) {
+        val listener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                photosEnabled = snapshot.child("photoSharing").getValue(Boolean::class.java) ?: true
+                videosEnabled = snapshot.child("videoSharing").getValue(Boolean::class.java) ?: true
+                readReceiptsEnabled = snapshot.child("readReceipts").getValue(Boolean::class.java) ?: true
+                onlineStatusEnabled = snapshot.child("onlineStatus").getValue(Boolean::class.java) ?: true
+            }
+            override fun onCancelled(databaseError: DatabaseError) { error = databaseError.message }
+        }
+        settingsRef.addValueEventListener(listener)
+        onDispose { settingsRef.removeEventListener(listener) }
+    }
+
+    fun saveSetting(key: String, value: Boolean) {
+        settingsRef.child(key).setValue(value)
+            .addOnFailureListener { error = it.localizedMessage ?: "Unable to save setting." }
+    }
+
+    Column(Modifier.fillMaxSize().background(Color(0xFF0B0D12)).padding(20.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onBack) { Text("← Back", color = Color(0xFFA78BFA), fontWeight = FontWeight.Bold) }
+            Text("Settings", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        }
+        Spacer(Modifier.height(18.dp))
+        Text("Privacy & sharing", color = Color(0xFFA78BFA), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+        SettingRow("Photo sharing", "Allow sending and receiving photos in chats", photosEnabled) {
+            photosEnabled = it
+            saveSetting("photoSharing", it)
+        }
+        SettingRow("Video sharing", "Allow sending and receiving videos in chats", videosEnabled) {
+            videosEnabled = it
+            saveSetting("videoSharing", it)
+        }
+        SettingRow("Read receipts", "Let people know when you have read their messages", readReceiptsEnabled) {
+            readReceiptsEnabled = it
+            saveSetting("readReceipts", it)
+        }
+        SettingRow("Online status", "Show when you are active", onlineStatusEnabled) {
+            onlineStatusEnabled = it
+            saveSetting("onlineStatus", it)
+        }
+        if (error.isNotBlank()) {
+            Spacer(Modifier.height(12.dp))
+            Text(error, color = Color(0xFFF87171), fontSize = 13.sp)
+        }
+    }
+}
+
+@Composable
+private fun SettingRow(title: String, description: String, enabled: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+            Text(description, color = Color(0xFF9CA3AF), fontSize = 12.sp)
+        }
+        Switch(checked = enabled, onCheckedChange = onChange)
+    }
+}
+
+@Composable
+private fun StoriesScreen(db: FirebaseDatabase, currentUid: String, currentEmail: String, onBack: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val stories = remember { mutableStateListOf<Story>() }
+    var pendingMedia by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var feedback by remember { mutableStateOf("") }
+    var saving by remember { mutableStateOf(false) }
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    val storiesRef = remember(db) { db.reference.child("stories") }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(60_000)
+            now = System.currentTimeMillis()
+            stories.removeAll { it.expiresAt <= now }
+        }
+    }
+
+    DisposableEffect(storiesRef) {
+        val listener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                val now = System.currentTimeMillis()
+                val active = mutableListOf<Story>()
+                snapshot.children.forEach { userStories ->
+                    val ownerUid = userStories.key ?: return@forEach
+                    userStories.children.forEach { item ->
+                        val id = item.key ?: return@forEach
+                        val expiresAt = item.child("expiresAt").getValue(Long::class.java) ?: 0L
+                        if (expiresAt <= now) {
+                            item.ref.removeValue()
+                            return@forEach
+                        }
+                        active.add(
+                            Story(
+                                id = id,
+                                ownerUid = ownerUid,
+                                ownerName = item.child("ownerName").getValue(String::class.java) ?: "User",
+                                mediaType = item.child("mediaType").getValue(String::class.java) ?: "",
+                                mediaData = item.child("mediaData").getValue(String::class.java) ?: "",
+                                createdAt = item.child("createdAt").getValue(Long::class.java) ?: 0L,
+                                expiresAt = expiresAt
+                            )
+                        )
+                    }
+                }
+                stories.clear()
+                stories.addAll(active.sortedByDescending { it.createdAt })
+            }
+            override fun onCancelled(error: DatabaseError) { feedback = error.message }
+        }
+        storiesRef.addValueEventListener(listener)
+        onDispose { storiesRef.removeEventListener(listener) }
+    }
+
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            scope.launch {
+                try {
+                    val encoded = withContext(Dispatchers.IO) { encodeProfilePhoto(context.contentResolver, uri) }
+                    pendingMedia = "image" to encoded
+                    feedback = "Photo selected. Share it to post your 12-hour story."
+                } catch (error: Exception) {
+                    feedback = error.localizedMessage ?: "Unable to prepare the selected photo."
+                }
+            }
+        }
+    }
+    val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            scope.launch {
+                try {
+                    val encoded = withContext(Dispatchers.IO) { encodeVideo(context, uri) }
+                    pendingMedia = "video" to encoded
+                    feedback = "Video selected. Share it to post your 12-hour story."
+                } catch (error: Exception) {
+                    feedback = error.localizedMessage ?: "Unable to prepare the selected video."
+                }
+            }
+        }
+    }
+
+    Column(Modifier.fillMaxSize().background(Color(0xFF0B0D12)).padding(16.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onBack) { Text("← Back", color = Color(0xFFA78BFA), fontWeight = FontWeight.Bold) }
+            Text("Stories", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        }
+        Text("Stories are visible to everyone and expire after 12 hours.", color = Color(0xFF9CA3AF), fontSize = 13.sp)
+        Spacer(Modifier.height(12.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = { imagePicker.launch("image/*") }) { Text("Add photo") }
+            OutlinedButton(onClick = { videoPicker.launch("video/*") }) { Text("Add video") }
+        }
+        pendingMedia?.let { (type, _) ->
+            Spacer(Modifier.height(8.dp))
+            Button(
+                enabled = !saving,
+                onClick = {
+                    val media = pendingMedia ?: return@Button
+                    saving = true
+                    val createdAt = System.currentTimeMillis()
+                    storiesRef.child(currentUid).push().setValue(
+                        mapOf(
+                            "ownerName" to currentEmail.substringBefore('@'),
+                            "mediaType" to media.first,
+                            "mediaData" to media.second,
+                            "createdAt" to createdAt,
+                            "expiresAt" to createdAt + STORY_LIFETIME_MS
+                        )
+                    ).addOnSuccessListener {
+                        pendingMedia = null
+                        feedback = "Your story is live for 12 hours."
+                        saving = false
+                    }.addOnFailureListener {
+                        feedback = it.localizedMessage ?: "Unable to post story."
+                        saving = false
+                    }
+                }
+            ) { Text(if (saving) "Posting..." else "Share ${type}") }
+        }
+        if (feedback.isNotBlank()) {
+            Spacer(Modifier.height(8.dp))
+            Text(feedback, color = if (feedback.contains("Unable")) Color(0xFFF87171) else Color(0xFFA78BFA), fontSize = 12.sp)
+        }
+        Spacer(Modifier.height(18.dp))
+        Text("Recent stories", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+        LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(stories.filter { it.expiresAt > now }, key = { "${it.ownerUid}_${it.id}" }) { story ->
+                StoryCard(story, context)
+            }
+        }
+    }
+}
+
+@Composable
+private fun StoryCard(story: Story, context: Context) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF191E2B)),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(Modifier.padding(12.dp)) {
+            Text(story.ownerName, color = Color.White, fontWeight = FontWeight.SemiBold)
+            Text("Expires in ${((story.expiresAt - System.currentTimeMillis()).coerceAtLeast(0) / 3_600_000L)}h", color = Color(0xFF9CA3AF), fontSize = 11.sp)
+            Spacer(Modifier.height(8.dp))
+            if (story.mediaType == "image") {
+                Base64Photo(story.mediaData, Modifier.fillMaxWidth().heightIn(max = 320.dp))
+            } else {
+                OutlinedButton(onClick = { openVideo(context, story.mediaData) }) {
+                    Text("▶ Play story video", color = Color(0xFFA78BFA))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Base64Photo(encoded: String, modifier: Modifier = Modifier) {
+    val bitmap = remember(encoded) {
+        try {
+            val bytes = Base64.decode(encoded, Base64.DEFAULT)
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
+    if (bitmap != null) {
+        Image(bitmap, contentDescription = "Shared photo", contentScale = ContentScale.Crop, modifier = modifier.clip(RoundedCornerShape(10.dp)))
+    } else {
+        Text("Unable to display photo", color = Color(0xFFF87171), fontSize = 12.sp)
+    }
+}
+
+private fun encodeVideo(context: Context, uri: Uri): String {
+    val input = context.contentResolver.openInputStream(uri)
+        ?: throw IOException("Unable to open the selected video.")
+    val output = ByteArrayOutputStream()
+    val buffer = ByteArray(16 * 1024)
+    input.use { stream ->
+        while (true) {
+            val count = stream.read(buffer)
+            if (count < 0) break
+            if (output.size() + count > MAX_MEDIA_BYTES) {
+                throw IOException("Videos must be 5 MB or smaller.")
+            }
+            output.write(buffer, 0, count)
+        }
+    }
+    if (output.size() == 0) throw IOException("The selected video is empty.")
+    return Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP)
+}
+
+private fun openVideo(context: Context, encoded: String) {
+    try {
+        val bytes = Base64.decode(encoded, Base64.DEFAULT)
+        val directory = File(context.cacheDir, "shared-media").apply { mkdirs() }
+        val videoFile = File(directory, "video-${System.currentTimeMillis()}.mp4")
+        FileOutputStream(videoFile).use { it.write(bytes) }
+        val contentUri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            videoFile
+        )
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(contentUri, "video/mp4")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(intent)
+    } catch (error: Exception) {
+        Toast.makeText(context, error.localizedMessage ?: "Unable to open video.", Toast.LENGTH_LONG).show()
+    }
+}
+
 @Composable
 fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: String, onSignOut: () -> Unit) {
     var myRole by remember { mutableStateOf("user") }
     var activeChat by remember { mutableStateOf<ChatContact?>(null) }
     var showAdminScreen by remember { mutableStateOf(false) }
     var showProfileScreen by remember { mutableStateOf(false) }
+    var showSettingsScreen by remember { mutableStateOf(false) }
+    var showStoriesScreen by remember { mutableStateOf(false) }
+    var sidebarExpanded by remember { mutableStateOf(false) }
     var showAddDialog by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     val contacts = remember { mutableStateListOf<ChatContact>() }
+    val onlineUsers = remember { mutableStateListOf<String>() }
+
+    DisposableEffect(db) {
+        val presenceRef = db.reference.child("presence")
+        val listener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                onlineUsers.clear()
+                onlineUsers.addAll(snapshot.children.mapNotNull { user ->
+                    user.key?.takeIf { user.child("online").getValue(Boolean::class.java) == true }
+                })
+            }
+            override fun onCancelled(error: DatabaseError) {}
+        }
+        presenceRef.addValueEventListener(listener)
+        onDispose { presenceRef.removeEventListener(listener) }
+    }
 
     LaunchedEffect(currentUid) {
         if (currentUid.isBlank()) return@LaunchedEffect
@@ -174,6 +517,46 @@ fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: Strin
         ref.child("uid").setValue(currentUid)
         ref.child("email").setValue(clean)
         ref.child("searchEmail").setValue(clean.lowercase())
+    }
+
+    DisposableEffect(currentUid) {
+        if (currentUid.isBlank()) return@DisposableEffect onDispose {}
+        val settingsRef = db.reference.child("users").child(currentUid).child("settings").child("onlineStatus")
+        val presenceRef = db.reference.child("presence").child(currentUid)
+        val connectedRef = db.reference.child(".info").child("connected")
+        var onlineEnabled = true
+        var connected = false
+        fun updatePresence() {
+            if (connected && onlineEnabled) {
+                presenceRef.onDisconnect().setValue(
+                    mapOf("online" to false, "lastSeen" to System.currentTimeMillis())
+                )
+                presenceRef.setValue(mapOf("online" to true, "lastSeen" to System.currentTimeMillis()))
+            } else if (!onlineEnabled) {
+                presenceRef.setValue(mapOf("online" to false, "lastSeen" to System.currentTimeMillis()))
+            }
+        }
+        val settingsListener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                onlineEnabled = snapshot.getValue(Boolean::class.java) ?: true
+                updatePresence()
+            }
+            override fun onCancelled(error: DatabaseError) {}
+        }
+        val connectedListener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                connected = snapshot.getValue(Boolean::class.java) == true
+                updatePresence()
+            }
+            override fun onCancelled(error: DatabaseError) {}
+        }
+        settingsRef.addValueEventListener(settingsListener)
+        connectedRef.addValueEventListener(connectedListener)
+        onDispose {
+            settingsRef.removeEventListener(settingsListener)
+            connectedRef.removeEventListener(connectedListener)
+            presenceRef.setValue(mapOf("online" to false, "lastSeen" to System.currentTimeMillis()))
+        }
     }
 
     DisposableEffect(currentUid) {
@@ -212,7 +595,28 @@ fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: Strin
 
     if (showProfileScreen) {
         BackHandler { showProfileScreen = false }
-        ProfileScreen(db, currentUid, currentEmail) { showProfileScreen = false }
+        ProfileScreen(
+            db,
+            currentUid,
+            currentEmail,
+            onBack = { showProfileScreen = false },
+            onOpenStories = {
+                showProfileScreen = false
+                showStoriesScreen = true
+            }
+        )
+        return
+    }
+
+    if (showSettingsScreen) {
+        BackHandler { showSettingsScreen = false }
+        SettingsScreen(db, currentUid) { showSettingsScreen = false }
+        return
+    }
+
+    if (showStoriesScreen) {
+        BackHandler { showStoriesScreen = false }
+        StoriesScreen(db, currentUid, currentEmail) { showStoriesScreen = false }
         return
     }
 
@@ -229,7 +633,8 @@ fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: Strin
         else contacts.filter { it.email.lowercase().contains(q) || it.lastMessage.lowercase().contains(q) }
     }
 
-    Column(Modifier.fillMaxSize().background(Color(0xFF0B0D12))) {
+    Box(Modifier.fillMaxSize().background(Color(0xFF0B0D12))) {
+      Column(Modifier.fillMaxSize().padding(start = 56.dp)) {
         Row(Modifier.fillMaxWidth().background(Color(0xFF151922)).padding(horizontal = 12.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
             Column(Modifier.weight(1f)) {
                 Text("CRUSIRE", color = Color(0xFF8B5CF6), fontSize = 20.sp, fontWeight = FontWeight.Bold)
@@ -273,13 +678,42 @@ fun CrusireHomeApp(db: FirebaseDatabase, currentUid: String, currentEmail: Strin
                             Spacer(Modifier.width(12.dp))
                             Column(Modifier.weight(1f)) {
                                 Text(contact.email, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                                Text(contact.lastMessage, color = Color(0xFF9CA3AF), fontSize = 12.sp, maxLines = 1)
+                                Text(
+                                    if (contact.uid in onlineUsers) "Online · ${contact.lastMessage}" else contact.lastMessage,
+                                    color = if (contact.uid in onlineUsers) Color(0xFF86EFAC) else Color(0xFF9CA3AF),
+                                    fontSize = 12.sp,
+                                    maxLines = 1
+                                )
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    Column(
+        Modifier
+            .align(Alignment.CenterStart)
+            .fillMaxHeight()
+            .width(if (sidebarExpanded) 196.dp else 56.dp)
+            .background(Color(0xCC202838), RoundedCornerShape(topEnd = 18.dp, bottomEnd = 18.dp))
+            .border(1.dp, Color(0x66D9E7FF), RoundedCornerShape(topEnd = 18.dp, bottomEnd = 18.dp))
+            .padding(horizontal = 4.dp, vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        TextButton(onClick = { sidebarExpanded = !sidebarExpanded }) {
+            Text(if (sidebarExpanded) "‹" else "☰", color = Color.White, fontSize = 21.sp)
+        }
+        if (sidebarExpanded) {
+            Text("CRUSIRE", color = Color(0xFFA78BFA), fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            Spacer(Modifier.height(18.dp))
+            TextButton(onClick = { sidebarExpanded = false }) { Text("Chats", color = Color.White) }
+            TextButton(onClick = { sidebarExpanded = false; showProfileScreen = true }) { Text("Profile", color = Color.White) }
+            TextButton(onClick = { sidebarExpanded = false; showStoriesScreen = true }) { Text("Stories", color = Color.White) }
+            TextButton(onClick = { sidebarExpanded = false; showSettingsScreen = true }) { Text("Settings", color = Color.White) }
+        }
+    }
     }
 
     if (showAddDialog) {
@@ -427,9 +861,89 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
     var draft by remember { mutableStateOf("") }
     var showSearch by remember { mutableStateOf(false) }
     var msgQuery by remember { mutableStateOf("") }
+    var photosEnabled by remember { mutableStateOf(true) }
+    var videosEnabled by remember { mutableStateOf(true) }
+    var readReceiptsEnabled by remember { mutableStateOf(true) }
     val messages = remember { mutableStateListOf<DirectMessage>() }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var mediaBusy by remember { mutableStateOf(false) }
+    var mediaFeedback by remember { mutableStateOf("") }
+    val settingsRef = remember(db, currentUid) { db.reference.child("users").child(currentUid).child("settings") }
 
-    DisposableEffect(chatId) {
+    DisposableEffect(settingsRef) {
+        val settingsListener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                photosEnabled = snapshot.child("photoSharing").getValue(Boolean::class.java) ?: true
+                videosEnabled = snapshot.child("videoSharing").getValue(Boolean::class.java) ?: true
+                readReceiptsEnabled = snapshot.child("readReceipts").getValue(Boolean::class.java) ?: true
+            }
+            override fun onCancelled(error: DatabaseError) { mediaFeedback = error.message }
+        }
+        settingsRef.addValueEventListener(settingsListener)
+        onDispose { settingsRef.removeEventListener(settingsListener) }
+    }
+
+    fun sendMedia(type: String, data: String) {
+        if ((type == "image" && !photosEnabled) || (type == "video" && !videosEnabled)) {
+            mediaFeedback = "This media type is disabled in Settings."
+            return
+        }
+        val messageRef = db.reference.child("direct_messages").child(chatId).push()
+        val timestamp = System.currentTimeMillis()
+        messageRef.setValue(
+            mapOf(
+                "senderUid" to currentUid,
+                "senderEmail" to currentEmail,
+                "text" to "",
+                "mediaType" to type,
+                "mediaData" to data,
+                "timestamp" to timestamp,
+                "readBy" to mapOf(currentUid to true)
+            )
+        ).addOnSuccessListener {
+            db.reference.child("user_chats").child(currentUid).child(otherUser.uid).child("lastMessage")
+                .setValue(if (type == "image") "Photo" else "Video")
+            db.reference.child("user_chats").child(otherUser.uid).child(currentUid).child("lastMessage")
+                .setValue(if (type == "image") "Photo" else "Video")
+            mediaFeedback = ""
+        }.addOnFailureListener {
+            mediaFeedback = it.localizedMessage ?: "Unable to send media."
+        }
+    }
+
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            mediaBusy = true
+            scope.launch {
+                try {
+                    val encoded = withContext(Dispatchers.IO) { encodeProfilePhoto(context.contentResolver, uri) }
+                    sendMedia("image", encoded)
+                } catch (error: Exception) {
+                    mediaFeedback = error.localizedMessage ?: "Unable to prepare photo."
+                } finally {
+                    mediaBusy = false
+                }
+            }
+        }
+    }
+    val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            mediaBusy = true
+            scope.launch {
+                try {
+                    val encoded = withContext(Dispatchers.IO) { encodeVideo(context, uri) }
+                    sendMedia("video", encoded)
+                } catch (error: Exception) {
+                    mediaFeedback = error.localizedMessage ?: "Unable to prepare video."
+                } finally {
+                    mediaBusy = false
+                }
+            }
+        }
+    }
+
+    DisposableEffect(chatId, readReceiptsEnabled) {
         val ref = db.reference.child("direct_messages").child(chatId).limitToLast(100)
         val listener = object : ValueEventListener {
             override fun onDataChange(s: DataSnapshot) {
@@ -440,7 +954,15 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
                     val sEm = c.child("senderEmail").getValue(String::class.java) ?: ""
                     val tx = c.child("text").getValue(String::class.java) ?: ""
                     val ts = c.child("timestamp").getValue(Long::class.java) ?: 0L
-                    if (tx.isNotBlank()) list.add(DirectMessage(id, sUid, sEm, tx, ts))
+                    val mediaType = c.child("mediaType").getValue(String::class.java) ?: ""
+                    val mediaData = c.child("mediaData").getValue(String::class.java) ?: ""
+                    val readBy = c.child("readBy").children.associate { it.key.orEmpty() to (it.getValue(Boolean::class.java) ?: false) }
+                    if (sUid != currentUid && readReceiptsEnabled && readBy[currentUid] != true) {
+                        c.ref.child("readBy").child(currentUid).setValue(true)
+                    }
+                    if (tx.isNotBlank() || mediaData.isNotBlank()) {
+                        list.add(DirectMessage(id, sUid, sEm, tx, ts, mediaType, mediaData, readBy))
+                    }
                 }
                 messages.clear(); messages.addAll(list)
             }
@@ -450,10 +972,8 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
         onDispose { ref.removeEventListener(listener) }
     }
 
-    val visible = remember(messages.size, msgQuery, showSearch) {
-        val q = if (showSearch) msgQuery.trim().lowercase() else ""
-        if (q.isEmpty()) messages.toList() else messages.filter { it.text.lowercase().contains(q) }
-    }
+    val q = if (showSearch) msgQuery.trim().lowercase() else ""
+    val visible = if (q.isEmpty()) messages.toList() else messages.filter { it.text.lowercase().contains(q) }
 
     Column(Modifier.fillMaxSize().background(Color(0xFF0B0D12))) {
         Row(Modifier.fillMaxWidth().background(Color(0xFF151922)).padding(horizontal = 12.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -473,7 +993,23 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
                 val mine = msg.senderUid == currentUid
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = if (mine) Arrangement.End else Arrangement.Start) {
                     Card(colors = CardDefaults.cardColors(containerColor = if (mine) Color(0xFF8B5CF6) else Color(0xFF151922)), shape = RoundedCornerShape(14.dp)) {
-                        Column(Modifier.padding(12.dp)) { Text(msg.text, color = Color.White, fontSize = 15.sp) }
+                    Column(Modifier.padding(12.dp)) {
+                        when (msg.mediaType) {
+                            "image" -> if (photosEnabled) Base64Photo(msg.mediaData, Modifier.widthIn(max = 240.dp).heightIn(max = 280.dp))
+                                else Text("Photo sharing is disabled.", color = Color.White, fontSize = 12.sp)
+                            "video" -> if (videosEnabled) TextButton(onClick = { openVideo(context, msg.mediaData) }) {
+                                Text("▶ Video attachment", color = Color.White)
+                            } else Text("Video sharing is disabled.", color = Color.White, fontSize = 12.sp)
+                        }
+                        if (msg.text.isNotBlank()) Text(msg.text, color = Color.White, fontSize = 15.sp)
+                        if (mine && readReceiptsEnabled) {
+                            Text(
+                                if (msg.readBy[otherUser.uid] == true) "Read" else "Sent",
+                                color = Color(0xFFD8CCFF),
+                                fontSize = 10.sp
+                            )
+                        }
+                    }
                     }
                 }
             }
@@ -485,6 +1021,12 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
                 .padding(10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            if (photosEnabled) {
+                TextButton(onClick = { imagePicker.launch("image/*") }, enabled = !mediaBusy) { Text("Photo", color = Color(0xFFA78BFA), fontSize = 11.sp) }
+            }
+            if (videosEnabled) {
+                TextButton(onClick = { videoPicker.launch("video/*") }, enabled = !mediaBusy) { Text("Video", color = Color(0xFFA78BFA), fontSize = 11.sp) }
+            }
             OutlinedTextField(
                 value = draft,
                 onValueChange = { draft = it },
@@ -512,7 +1054,8 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
                             "senderUid" to currentUid,
                             "senderEmail" to currentEmail,
                             "text" to clean,
-                            "timestamp" to System.currentTimeMillis()
+                            "timestamp" to System.currentTimeMillis(),
+                            "readBy" to mapOf(currentUid to true)
                         )
                     )
                     db.reference.child("user_chats").child(currentUid).child(otherUser.uid).child("lastMessage").setValue(clean)
@@ -523,6 +1066,9 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
                 Text("Send")
             }
         }
+        if (mediaFeedback.isNotBlank()) {
+            Text(mediaFeedback, color = Color(0xFFF87171), fontSize = 12.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
+        }
     }
 }
 
@@ -531,7 +1077,8 @@ private fun ProfileScreen(
     db: FirebaseDatabase,
     currentUid: String,
     currentEmail: String,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onOpenStories: () -> Unit
 ) {
     var displayName by remember(currentUid) {
         mutableStateOf(currentEmail.substringBefore('@').ifBlank { "user" })
@@ -660,6 +1207,10 @@ private fun ProfileScreen(
             fontSize = 13.sp
         )
         Spacer(Modifier.height(24.dp))
+        OutlinedButton(onClick = onOpenStories, modifier = Modifier.fillMaxWidth()) {
+            Text("Add or view stories", color = Color(0xFFA78BFA))
+        }
+        Spacer(Modifier.height(12.dp))
         OutlinedTextField(
             value = displayName,
             onValueChange = {
