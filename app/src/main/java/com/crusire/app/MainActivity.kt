@@ -48,10 +48,15 @@ import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseError
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.ValueEventListener
+import com.google.firebase.storage.FirebaseStorage
+import java.net.HttpURLConnection
+import java.net.URL
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.FilterInputStream
 import java.io.IOException
+import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -70,7 +75,8 @@ private data class DirectMessage(
     val mediaType: String = "",
     val mediaData: String = "",
     val readBy: Map<String, Boolean> = emptyMap(),
-    val edited: Boolean = false
+    val edited: Boolean = false,
+    val mediaUrl: String = ""
 )
 private data class Story(
     val id: String,
@@ -79,7 +85,8 @@ private data class Story(
     val mediaType: String,
     val mediaData: String,
     val createdAt: Long,
-    val expiresAt: Long
+    val expiresAt: Long,
+    val mediaUrl: String = ""
 )
 private data class UserProfile(val uid: String, val email: String, val role: String)
 private data class RuleViolation(
@@ -90,8 +97,70 @@ private data class RuleViolation(
     val timestamp: Long
 )
 
+private fun DataSnapshot.stringValue(): String? = value as? String
+private fun DataSnapshot.booleanValue(): Boolean? = value as? Boolean
+private fun DataSnapshot.longValue(): Long? = (value as? Number)?.toLong()
+
 private const val STORY_LIFETIME_MS = 12 * 60 * 60 * 1000L
 private const val MAX_MEDIA_BYTES = 5 * 1024 * 1024
+private const val CHAT_PAGE_SIZE = 5
+
+private fun parseMessages(snapshot: DataSnapshot, currentUid: String, readReceiptsEnabled: Boolean): List<DirectMessage> {
+    val parsed = mutableListOf<DirectMessage>()
+    for (child in snapshot.children) {
+        val id = child.key ?: continue
+        val senderUid = child.child("senderUid").stringValue() ?: ""
+        val text = child.child("text").stringValue() ?: ""
+        val mediaType = child.child("mediaType").stringValue() ?: ""
+        val mediaData = child.child("mediaData").stringValue() ?: ""
+        val mediaUrl = child.child("mediaUrl").stringValue() ?: ""
+        val readBy = child.child("readBy").children.associate {
+            it.key.orEmpty() to (it.booleanValue() ?: false)
+        }
+        if (senderUid != currentUid && readReceiptsEnabled && readBy[currentUid] != true) {
+            child.ref.child("readBy").child(currentUid).setValue(true)
+        }
+        if (text.isNotBlank() || mediaData.isNotBlank() || mediaUrl.isNotBlank()) {
+            parsed.add(
+                DirectMessage(
+                    id = id,
+                    senderUid = senderUid,
+                    senderEmail = child.child("senderEmail").stringValue() ?: "",
+                    text = text,
+                    timestamp = child.child("timestamp").longValue() ?: 0L,
+                    mediaType = mediaType,
+                    mediaData = mediaData,
+                    readBy = readBy,
+                    edited = child.child("edited").booleanValue() ?: false,
+                    mediaUrl = mediaUrl
+                )
+            )
+        }
+    }
+    return parsed
+}
+
+private fun uploadMedia(
+    uri: Uri,
+    objectPath: String,
+    onSuccess: (String) -> Unit,
+    onFailure: (String) -> Unit
+) {
+    try {
+        val storageRef = FirebaseStorage.getInstance().reference.child(objectPath)
+        storageRef.putFile(uri)
+            .continueWithTask { task ->
+                if (!task.isSuccessful) {
+                    throw task.exception ?: IOException("Unable to upload media.")
+                }
+                storageRef.downloadUrl
+            }
+            .addOnSuccessListener { onSuccess(it.toString()) }
+            .addOnFailureListener { onFailure(it.localizedMessage ?: "Unable to upload media.") }
+    } catch (error: Exception) {
+        onFailure(error.localizedMessage ?: "Firebase Storage is unavailable.")
+    }
+}
 
 private fun buildChatId(first: String, second: String): String =
     listOf(first, second).sorted().joinToString("_")
@@ -106,6 +175,7 @@ class MainActivity : ComponentActivity() {
                     .setApplicationId("1:700387414919:android:21f284052de4d27f67b922")
                     .setApiKey("AIzaSyDXm7Uibbkyr9JnNntqJ1NYtOwM7vtAxiI")
                     .setDatabaseUrl(DB_URL)
+                    .setStorageBucket("causeire-943c5.firebasestorage.app")
                     .build()
                 FirebaseApp.initializeApp(this, options)
             }
@@ -260,10 +330,10 @@ private fun SettingsScreen(
     DisposableEffect(settingsRef) {
         val listener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
-                photosEnabled = snapshot.child("photoSharing").getValue(Boolean::class.java) ?: true
-                videosEnabled = snapshot.child("videoSharing").getValue(Boolean::class.java) ?: true
-                readReceiptsEnabled = snapshot.child("readReceipts").getValue(Boolean::class.java) ?: true
-                onlineStatusEnabled = snapshot.child("onlineStatus").getValue(Boolean::class.java) ?: true
+                photosEnabled = snapshot.child("photoSharing").booleanValue() ?: true
+                videosEnabled = snapshot.child("videoSharing").booleanValue() ?: true
+                readReceiptsEnabled = snapshot.child("readReceipts").booleanValue() ?: true
+                onlineStatusEnabled = snapshot.child("onlineStatus").booleanValue() ?: true
             }
             override fun onCancelled(databaseError: DatabaseError) { error = databaseError.message }
         }
@@ -331,7 +401,7 @@ private fun StoriesScreen(db: FirebaseDatabase, currentUid: String, currentEmail
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val stories = remember { mutableStateListOf<Story>() }
-    var pendingMedia by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var pendingMedia by remember { mutableStateOf<Pair<String, Uri>?>(null) }
     var feedback by remember { mutableStateOf("") }
     var saving by remember { mutableStateOf(false) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -342,8 +412,8 @@ private fun StoriesScreen(db: FirebaseDatabase, currentUid: String, currentEmail
     DisposableEffect(userRef) {
         val listener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
-                currentUsername = snapshot.child("username").getValue(String::class.java)
-                    ?: snapshot.child("displayName").getValue(String::class.java)
+                currentUsername = snapshot.child("username").stringValue()
+                    ?: snapshot.child("displayName").stringValue()
                     ?: ""
             }
             override fun onCancelled(error: DatabaseError) { feedback = error.message }
@@ -369,7 +439,7 @@ private fun StoriesScreen(db: FirebaseDatabase, currentUid: String, currentEmail
                     val ownerUid = userStories.key ?: return@forEach
                     userStories.children.forEach { item ->
                         val id = item.key ?: return@forEach
-                        val expiresAt = item.child("expiresAt").getValue(Long::class.java) ?: 0L
+                        val expiresAt = item.child("expiresAt").longValue() ?: 0L
                         if (expiresAt <= now) {
                             item.ref.removeValue()
                             return@forEach
@@ -378,11 +448,12 @@ private fun StoriesScreen(db: FirebaseDatabase, currentUid: String, currentEmail
                             Story(
                                 id = id,
                                 ownerUid = ownerUid,
-                                ownerName = item.child("ownerName").getValue(String::class.java) ?: "User",
-                                mediaType = item.child("mediaType").getValue(String::class.java) ?: "",
-                                mediaData = item.child("mediaData").getValue(String::class.java) ?: "",
-                                createdAt = item.child("createdAt").getValue(Long::class.java) ?: 0L,
-                                expiresAt = expiresAt
+                                ownerName = item.child("ownerName").stringValue() ?: "User",
+                                mediaType = item.child("mediaType").stringValue() ?: "",
+                                mediaData = item.child("mediaData").stringValue() ?: "",
+                                createdAt = item.child("createdAt").longValue() ?: 0L,
+                                expiresAt = expiresAt,
+                                mediaUrl = item.child("mediaUrl").stringValue() ?: ""
                             )
                         )
                     }
@@ -400,8 +471,8 @@ private fun StoriesScreen(db: FirebaseDatabase, currentUid: String, currentEmail
         if (uri != null) {
             scope.launch {
                 try {
-                    val encoded = withContext(Dispatchers.IO) { encodeProfilePhoto(context.contentResolver, uri) }
-                    pendingMedia = "image" to encoded
+                    val uploadUri = withContext(Dispatchers.IO) { compressPhotoForUpload(context, uri) }
+                    pendingMedia = "image" to uploadUri
                     feedback = "Photo selected. Share it to post your 12-hour story."
                 } catch (error: Exception) {
                     feedback = error.localizedMessage ?: "Unable to prepare the selected photo."
@@ -411,14 +482,12 @@ private fun StoriesScreen(db: FirebaseDatabase, currentUid: String, currentEmail
     }
     val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
-            scope.launch {
-                try {
-                    val encoded = withContext(Dispatchers.IO) { encodeVideo(context, uri) }
-                    pendingMedia = "video" to encoded
-                    feedback = "Video selected. Share it to post your 12-hour story."
-                } catch (error: Exception) {
-                    feedback = error.localizedMessage ?: "Unable to prepare the selected video."
-                }
+            try {
+                validateVideoSize(context, uri)
+                pendingMedia = "video" to uri
+                feedback = "Video selected. Share it to post your 12-hour story."
+            } catch (error: IOException) {
+                feedback = error.localizedMessage ?: "Unable to prepare the selected video."
             }
         }
     }
@@ -442,22 +511,32 @@ private fun StoriesScreen(db: FirebaseDatabase, currentUid: String, currentEmail
                     val media = pendingMedia ?: return@Button
                     saving = true
                     val createdAt = System.currentTimeMillis()
-                    storiesRef.child(currentUid).push().setValue(
-                        mapOf(
-                            "ownerName" to currentUsername.ifBlank { currentEmail.substringBefore('@') },
-                            "mediaType" to media.first,
-                            "mediaData" to media.second,
-                            "createdAt" to createdAt,
-                            "expiresAt" to createdAt + STORY_LIFETIME_MS
-                        )
-                    ).addOnSuccessListener {
-                        pendingMedia = null
-                        feedback = "Your story is live for 12 hours."
-                        saving = false
-                    }.addOnFailureListener {
-                        feedback = it.localizedMessage ?: "Unable to post story."
-                        saving = false
-                    }
+                    uploadMedia(
+                        media.second,
+                        "stories/$currentUid/${UUID.randomUUID()}",
+                        onSuccess = { mediaUrl ->
+                            storiesRef.child(currentUid).push().setValue(
+                                mapOf(
+                                    "ownerName" to currentUsername.ifBlank { currentEmail.substringBefore('@') },
+                                    "mediaType" to media.first,
+                                    "mediaUrl" to mediaUrl,
+                                    "createdAt" to createdAt,
+                                    "expiresAt" to createdAt + STORY_LIFETIME_MS
+                                )
+                            ).addOnSuccessListener {
+                                pendingMedia = null
+                                feedback = "Your story is live for 12 hours."
+                                saving = false
+                            }.addOnFailureListener {
+                                feedback = it.localizedMessage ?: "Unable to post story."
+                                saving = false
+                            }
+                        },
+                        onFailure = {
+                            feedback = it
+                            saving = false
+                        }
+                    )
                 }
             ) { Text(if (saving) "Posting..." else "Share ${type}") }
         }
@@ -487,9 +566,16 @@ private fun StoryCard(story: Story, context: Context) {
             Text("Expires in ${((story.expiresAt - System.currentTimeMillis()).coerceAtLeast(0) / 3_600_000L)}h", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
             Spacer(Modifier.height(8.dp))
             if (story.mediaType == "image") {
-                Base64Photo(story.mediaData, Modifier.fillMaxWidth().heightIn(max = 320.dp))
+                if (story.mediaUrl.isNotBlank()) {
+                    RemotePhoto(story.mediaUrl, Modifier.fillMaxWidth().heightIn(max = 320.dp))
+                } else {
+                    Base64Photo(story.mediaData, Modifier.fillMaxWidth().heightIn(max = 320.dp))
+                }
             } else {
-                OutlinedButton(onClick = { openVideo(context, story.mediaData) }) {
+                OutlinedButton(onClick = {
+                    if (story.mediaUrl.isNotBlank()) openRemoteVideo(context, story.mediaUrl)
+                    else openVideo(context, story.mediaData)
+                }) {
                     Text("▶ Play story video", color = Color(0xFFA78BFA))
                 }
             }
@@ -514,23 +600,63 @@ private fun Base64Photo(encoded: String, modifier: Modifier = Modifier) {
     }
 }
 
-private fun encodeVideo(context: Context, uri: Uri): String {
-    val input = context.contentResolver.openInputStream(uri)
-        ?: throw IOException("Unable to open the selected video.")
-    val output = ByteArrayOutputStream()
-    val buffer = ByteArray(16 * 1024)
-    input.use { stream ->
-        while (true) {
-            val count = stream.read(buffer)
-            if (count < 0) break
-            if (output.size() + count > MAX_MEDIA_BYTES) {
-                throw IOException("Videos must be 5 MB or smaller.")
-            }
-            output.write(buffer, 0, count)
+@Composable
+private fun RemotePhoto(url: String, modifier: Modifier = Modifier) {
+    var bitmap by remember(url) { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
+    var failed by remember(url) { mutableStateOf(false) }
+    LaunchedEffect(url) {
+        try {
+            bitmap = withContext(Dispatchers.IO) { downloadPhoto(url) }
+        } catch (_: IOException) {
+            failed = true
         }
     }
-    if (output.size() == 0) throw IOException("The selected video is empty.")
-    return Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP)
+    when {
+        bitmap != null -> Image(
+            bitmap = bitmap!!,
+            contentDescription = "Shared photo",
+            contentScale = ContentScale.Crop,
+            modifier = modifier.clip(RoundedCornerShape(10.dp))
+        )
+        failed -> Text("Unable to load photo.", color = Color(0xFFF87171), fontSize = 12.sp)
+        else -> CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+    }
+}
+
+private fun downloadPhoto(url: String): androidx.compose.ui.graphics.ImageBitmap {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    openHttp(url).use { BitmapFactory.decodeStream(it, null, bounds) }
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+        throw IOException("Unsupported image.")
+    }
+    var sampleSize = 1
+    while (maxOf(bounds.outWidth, bounds.outHeight) / sampleSize > 1024) sampleSize *= 2
+    val options = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+    val bitmap = openHttp(url).use { BitmapFactory.decodeStream(it, null, options) }
+        ?: throw IOException("Unable to decode image.")
+    return bitmap.asImageBitmap()
+}
+
+private fun openHttp(url: String): java.io.InputStream {
+    val connection = URL(url).openConnection() as HttpURLConnection
+    connection.connectTimeout = 10_000
+    connection.readTimeout = 15_000
+    connection.instanceFollowRedirects = true
+    return try {
+        val stream = connection.inputStream
+        object : FilterInputStream(stream) {
+            override fun close() {
+                try {
+                    super.close()
+                } finally {
+                    connection.disconnect()
+                }
+            }
+        }
+    } catch (error: IOException) {
+        connection.disconnect()
+        throw error
+    }
 }
 
 private fun openVideo(context: Context, encoded: String) {
@@ -551,6 +677,25 @@ private fun openVideo(context: Context, encoded: String) {
         context.startActivity(intent)
     } catch (error: Exception) {
         Toast.makeText(context, error.localizedMessage ?: "Unable to open video.", Toast.LENGTH_LONG).show()
+    }
+}
+
+private fun openRemoteVideo(context: Context, url: String) {
+    try {
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(Uri.parse(url), "video/*")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(intent)
+    } catch (error: Exception) {
+        Toast.makeText(context, error.localizedMessage ?: "Unable to open video.", Toast.LENGTH_LONG).show()
+    }
+}
+
+private fun validateVideoSize(context: Context, uri: Uri) {
+    val size = context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length }
+    if (size != null && size > MAX_MEDIA_BYTES) {
+        throw IOException("Videos must be 5 MB or smaller.")
     }
 }
 
@@ -581,7 +726,7 @@ fun CrusireHomeApp(
             override fun onDataChange(snapshot: DataSnapshot) {
                 onlineUsers.clear()
                 onlineUsers.addAll(snapshot.children.mapNotNull { user ->
-                    user.key?.takeIf { user.child("online").getValue(Boolean::class.java) == true }
+                    user.key?.takeIf { user.child("online").booleanValue() == true }
                 })
             }
             override fun onCancelled(error: DatabaseError) {}
@@ -618,14 +763,14 @@ fun CrusireHomeApp(
         }
         val settingsListener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
-                onlineEnabled = snapshot.getValue(Boolean::class.java) ?: true
+                onlineEnabled = snapshot.booleanValue() ?: true
                 updatePresence()
             }
             override fun onCancelled(error: DatabaseError) {}
         }
         val connectedListener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
-                connected = snapshot.getValue(Boolean::class.java) == true
+                connected = snapshot.booleanValue() == true
                 updatePresence()
             }
             override fun onCancelled(error: DatabaseError) {}
@@ -643,7 +788,7 @@ fun CrusireHomeApp(
         if (currentUid.isBlank()) return@DisposableEffect onDispose {}
         val roleRef = db.reference.child("users").child(currentUid).child("role")
         val roleListener = object : ValueEventListener {
-            override fun onDataChange(s: DataSnapshot) { s.getValue(String::class.java)?.let { if (it.isNotBlank()) myRole = it } }
+            override fun onDataChange(s: DataSnapshot) { s.stringValue()?.let { if (it.isNotBlank()) myRole = it } }
             override fun onCancelled(e: DatabaseError) {}
         }
         roleRef.addValueEventListener(roleListener)
@@ -654,8 +799,8 @@ fun CrusireHomeApp(
                 val list = mutableListOf<ChatContact>()
                 for (c in s.children) {
                     val uid = c.key ?: continue
-                    val em = c.child("email").getValue(String::class.java) ?: "Unknown"
-                    val last = c.child("lastMessage").getValue(String::class.java) ?: "Tap to chat"
+                    val em = c.child("email").stringValue() ?: "Unknown"
+                    val last = c.child("lastMessage").stringValue() ?: "Tap to chat"
                     list.add(ChatContact(uid, em, last))
                 }
                 contacts.clear(); contacts.addAll(list)
@@ -815,8 +960,8 @@ fun AdminScreen(db: FirebaseDatabase, onBack: () -> Unit) {
                 val list = mutableListOf<UserProfile>()
                 for (c in s.children) {
                     val uid = c.key ?: continue
-                    val em = c.child("email").getValue(String::class.java) ?: "Unknown"
-                    val rl = c.child("role").getValue(String::class.java) ?: "user"
+                    val em = c.child("email").stringValue() ?: "Unknown"
+                    val rl = c.child("role").stringValue() ?: "user"
                     list.add(UserProfile(uid, em, rl))
                 }
                 users.clear(); users.addAll(list)
@@ -831,10 +976,10 @@ fun AdminScreen(db: FirebaseDatabase, onBack: () -> Unit) {
                 val list = mutableListOf<RuleViolation>()
                 for (c in s.children) {
                     val id = c.key ?: continue
-                    val em = c.child("actorEmail").getValue(String::class.java) ?: "Unknown"
-                    val rsn = c.child("reason").getValue(String::class.java) ?: "Rule Violation"
-                    val dtl = c.child("detail").getValue(String::class.java) ?: ""
-                    val ts = c.child("timestamp").getValue(Long::class.java) ?: 0L
+                    val em = c.child("actorEmail").stringValue() ?: "Unknown"
+                    val rsn = c.child("reason").stringValue() ?: "Rule Violation"
+                    val dtl = c.child("detail").stringValue() ?: ""
+                    val ts = c.child("timestamp").longValue() ?: 0L
                     list.add(RuleViolation(id, em, rsn, dtl, ts))
                 }
                 violations.clear(); violations.addAll(list.reversed())
@@ -895,8 +1040,8 @@ fun AddPersonDialog(db: FirebaseDatabase, currentUid: String, currentEmail: Stri
                 for (c in snap.children) {
                     val uid = c.key ?: continue
                     if (uid == currentUid) continue
-                    val em = c.child("email").getValue(String::class.java) ?: continue
-                    val rl = c.child("role").getValue(String::class.java) ?: "user"
+                    val em = c.child("email").stringValue() ?: continue
+                    val rl = c.child("role").stringValue() ?: "user"
                     results.add(UserProfile(uid, em, rl))
                 }
                 status = if (results.isEmpty()) "No user found for \"$q\"." else ""
@@ -948,6 +1093,9 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
     var videosEnabled by remember { mutableStateOf(true) }
     var readReceiptsEnabled by remember { mutableStateOf(true) }
     val messages = remember { mutableStateListOf<DirectMessage>() }
+    val olderMessages = remember { mutableStateListOf<DirectMessage>() }
+    var hasOlderMessages by remember { mutableStateOf(false) }
+    var loadingOlderMessages by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var mediaBusy by remember { mutableStateOf(false) }
@@ -957,9 +1105,9 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
     DisposableEffect(settingsRef) {
         val settingsListener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
-                photosEnabled = snapshot.child("photoSharing").getValue(Boolean::class.java) ?: true
-                videosEnabled = snapshot.child("videoSharing").getValue(Boolean::class.java) ?: true
-                readReceiptsEnabled = snapshot.child("readReceipts").getValue(Boolean::class.java) ?: true
+                photosEnabled = snapshot.child("photoSharing").booleanValue() ?: true
+                videosEnabled = snapshot.child("videoSharing").booleanValue() ?: true
+                readReceiptsEnabled = snapshot.child("readReceipts").booleanValue() ?: true
             }
             override fun onCancelled(error: DatabaseError) { mediaFeedback = error.message }
         }
@@ -967,32 +1115,46 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
         onDispose { settingsRef.removeEventListener(settingsListener) }
     }
 
-    fun sendMedia(type: String, data: String) {
+    fun sendMedia(type: String, uri: Uri) {
         if ((type == "image" && !photosEnabled) || (type == "video" && !videosEnabled)) {
             mediaFeedback = "This media type is disabled in Settings."
+            mediaBusy = false
             return
         }
         val messageRef = db.reference.child("direct_messages").child(chatId).push()
         val timestamp = System.currentTimeMillis()
-        messageRef.setValue(
-            mapOf(
-                "senderUid" to currentUid,
-                "senderEmail" to currentEmail,
-                "text" to "",
-                "mediaType" to type,
-                "mediaData" to data,
-                "timestamp" to timestamp,
-                "readBy" to mapOf(currentUid to true)
-            )
-        ).addOnSuccessListener {
-            db.reference.child("user_chats").child(currentUid).child(otherUser.uid).child("lastMessage")
-                .setValue(if (type == "image") "Photo" else "Video")
-            db.reference.child("user_chats").child(otherUser.uid).child(currentUid).child("lastMessage")
-                .setValue(if (type == "image") "Photo" else "Video")
-            mediaFeedback = ""
-        }.addOnFailureListener {
-            mediaFeedback = it.localizedMessage ?: "Unable to send media."
-        }
+        mediaBusy = true
+        mediaFeedback = ""
+        uploadMedia(
+            uri,
+            "chat_media/$chatId/${messageRef.key ?: UUID.randomUUID()}",
+            onSuccess = { mediaUrl ->
+                messageRef.setValue(
+                    mapOf(
+                        "senderUid" to currentUid,
+                        "senderEmail" to currentEmail,
+                        "text" to "",
+                        "mediaType" to type,
+                        "mediaUrl" to mediaUrl,
+                        "timestamp" to timestamp,
+                        "readBy" to mapOf(currentUid to true)
+                    )
+                ).addOnSuccessListener {
+                    db.reference.child("user_chats").child(currentUid).child(otherUser.uid).child("lastMessage")
+                        .setValue(if (type == "image") "Photo" else "Video")
+                    db.reference.child("user_chats").child(otherUser.uid).child(currentUid).child("lastMessage")
+                        .setValue(if (type == "image") "Photo" else "Video")
+                    mediaBusy = false
+                }.addOnFailureListener {
+                    mediaFeedback = it.localizedMessage ?: "Unable to send media."
+                    mediaBusy = false
+                }
+            },
+            onFailure = {
+                mediaFeedback = it
+                mediaBusy = false
+            }
+        )
     }
 
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -1000,11 +1162,10 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
             mediaBusy = true
             scope.launch {
                 try {
-                    val encoded = withContext(Dispatchers.IO) { encodeProfilePhoto(context.contentResolver, uri) }
-                    sendMedia("image", encoded)
+                    val uploadUri = withContext(Dispatchers.IO) { compressPhotoForUpload(context, uri) }
+                    sendMedia("image", uploadUri)
                 } catch (error: Exception) {
                     mediaFeedback = error.localizedMessage ?: "Unable to prepare photo."
-                } finally {
                     mediaBusy = false
                 }
             }
@@ -1012,43 +1173,23 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
     }
     val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
-            mediaBusy = true
-            scope.launch {
-                try {
-                    val encoded = withContext(Dispatchers.IO) { encodeVideo(context, uri) }
-                    sendMedia("video", encoded)
-                } catch (error: Exception) {
-                    mediaFeedback = error.localizedMessage ?: "Unable to prepare video."
-                } finally {
-                    mediaBusy = false
-                }
+            try {
+                validateVideoSize(context, uri)
+                sendMedia("video", uri)
+            } catch (error: IOException) {
+                mediaFeedback = error.localizedMessage ?: "Unable to prepare video."
             }
         }
     }
 
     DisposableEffect(chatId, readReceiptsEnabled) {
-        val ref = db.reference.child("direct_messages").child(chatId).limitToLast(100)
+        val ref = db.reference.child("direct_messages").child(chatId).limitToLast(CHAT_PAGE_SIZE)
         val listener = object : ValueEventListener {
             override fun onDataChange(s: DataSnapshot) {
-                val list = mutableListOf<DirectMessage>()
-                for (c in s.children) {
-                    val id = c.key ?: continue
-                    val sUid = c.child("senderUid").getValue(String::class.java) ?: ""
-                    val sEm = c.child("senderEmail").getValue(String::class.java) ?: ""
-                    val tx = c.child("text").getValue(String::class.java) ?: ""
-                    val ts = c.child("timestamp").getValue(Long::class.java) ?: 0L
-                    val mediaType = c.child("mediaType").getValue(String::class.java) ?: ""
-                    val mediaData = c.child("mediaData").getValue(String::class.java) ?: ""
-                    val readBy = c.child("readBy").children.associate { it.key.orEmpty() to (it.getValue(Boolean::class.java) ?: false) }
-                    val edited = c.child("edited").getValue(Boolean::class.java) ?: false
-                    if (sUid != currentUid && readReceiptsEnabled && readBy[currentUid] != true) {
-                        c.ref.child("readBy").child(currentUid).setValue(true)
-                    }
-                    if (tx.isNotBlank() || mediaData.isNotBlank()) {
-                        list.add(DirectMessage(id, sUid, sEm, tx, ts, mediaType, mediaData, readBy, edited))
-                    }
-                }
-                messages.clear(); messages.addAll(list)
+                val latest = parseMessages(s, currentUid, readReceiptsEnabled)
+                messages.clear()
+                messages.addAll(latest)
+                hasOlderMessages = s.childrenCount >= CHAT_PAGE_SIZE
             }
             override fun onCancelled(e: DatabaseError) {}
         }
@@ -1056,8 +1197,33 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
         onDispose { ref.removeEventListener(listener) }
     }
 
+    fun loadOlderMessages() {
+        val oldestId = olderMessages.firstOrNull()?.id ?: messages.firstOrNull()?.id ?: return
+        if (loadingOlderMessages || !hasOlderMessages) return
+        loadingOlderMessages = true
+        db.reference.child("direct_messages").child(chatId)
+            .orderByKey()
+            .endAt(oldestId)
+            .limitToLast(CHAT_PAGE_SIZE + 1)
+            .get()
+            .addOnSuccessListener { snapshot ->
+                val page = parseMessages(snapshot, currentUid, readReceiptsEnabled)
+                val existingIds = olderMessages.mapTo(mutableSetOf()) { it.id }
+                existingIds.addAll(messages.map { it.id })
+                val additional = page.filter { it.id != oldestId && it.id !in existingIds }
+                olderMessages.addAll(0, additional)
+                hasOlderMessages = additional.isNotEmpty() && page.size >= CHAT_PAGE_SIZE + 1
+                loadingOlderMessages = false
+            }
+            .addOnFailureListener {
+                mediaFeedback = it.localizedMessage ?: "Unable to load older messages."
+                loadingOlderMessages = false
+            }
+    }
+
     val q = if (showSearch) msgQuery.trim().lowercase() else ""
-    val visible = if (q.isEmpty()) messages.toList() else messages.filter { it.text.lowercase().contains(q) }
+    val allMessages = (olderMessages + messages).distinctBy { it.id }.sortedBy { it.timestamp }
+    val visible = if (q.isEmpty()) allMessages else allMessages.filter { it.text.lowercase().contains(q) }
 
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal = 12.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1072,6 +1238,15 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
         if (showSearch) {
             OutlinedTextField(value = msgQuery, onValueChange = { msgQuery = it }, placeholder = { Text("Search in chat") }, singleLine = true, modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp))
         }
+        if (hasOlderMessages) {
+            TextButton(
+                onClick = ::loadOlderMessages,
+                enabled = !loadingOlderMessages,
+                modifier = Modifier.align(Alignment.CenterHorizontally)
+            ) {
+                Text(if (loadingOlderMessages) "Loading..." else "Load older messages")
+            }
+        }
         LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(visible, key = { it.id }) { msg ->
                 val mine = msg.senderUid == currentUid
@@ -1079,9 +1254,18 @@ fun DirectChatScreen(db: FirebaseDatabase, currentUid: String, currentEmail: Str
                     Card(colors = CardDefaults.cardColors(containerColor = if (mine) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface), shape = RoundedCornerShape(14.dp)) {
                     Column(Modifier.padding(12.dp)) {
                         when (msg.mediaType) {
-                            "image" -> if (photosEnabled) Base64Photo(msg.mediaData, Modifier.widthIn(max = 240.dp).heightIn(max = 280.dp))
+                            "image" -> if (photosEnabled) {
+                                if (msg.mediaUrl.isNotBlank()) {
+                                    RemotePhoto(msg.mediaUrl, Modifier.widthIn(max = 240.dp).heightIn(max = 280.dp))
+                                } else {
+                                    Base64Photo(msg.mediaData, Modifier.widthIn(max = 240.dp).heightIn(max = 280.dp))
+                                }
+                            }
                                 else Text("Photo sharing is disabled.", color = if (mine) Color.White else MaterialTheme.colorScheme.onSurface, fontSize = 12.sp)
-                            "video" -> if (videosEnabled) TextButton(onClick = { openVideo(context, msg.mediaData) }) {
+                            "video" -> if (videosEnabled) TextButton(onClick = {
+                                if (msg.mediaUrl.isNotBlank()) openRemoteVideo(context, msg.mediaUrl)
+                                else openVideo(context, msg.mediaData)
+                            }) {
                                 Text("▶ Video attachment", color = if (mine) Color.White else MaterialTheme.colorScheme.primary)
                             } else Text("Video sharing is disabled.", color = if (mine) Color.White else MaterialTheme.colorScheme.onSurface, fontSize = 12.sp)
                         }
@@ -1269,11 +1453,11 @@ private fun ProfileScreen(
     DisposableEffect(userRef) {
         val listener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
-                (snapshot.child("username").getValue(String::class.java)
-                    ?: snapshot.child("displayName").getValue(String::class.java))
+                (snapshot.child("username").stringValue()
+                    ?: snapshot.child("displayName").stringValue())
                     ?.takeIf { it.isNotBlank() }
                     ?.let { displayName = it }
-                photoBase64 = snapshot.child("photoBase64").getValue(String::class.java)
+                photoBase64 = snapshot.child("photoBase64").stringValue()
             }
 
             override fun onCancelled(error: DatabaseError) {
@@ -1486,4 +1670,17 @@ private fun encodeProfilePhoto(contentResolver: ContentResolver, uri: Uri): Stri
     } finally {
         profileBitmap.recycle()
     }
+}
+
+private fun compressPhotoForUpload(context: Context, uri: Uri): Uri {
+    val encodedPhoto = encodeProfilePhoto(context.contentResolver, uri)
+    val bytes = Base64.decode(encodedPhoto, Base64.NO_WRAP)
+    val directory = File(context.cacheDir, "shared-media").apply { mkdirs() }
+    val imageFile = File(directory, "photo-${UUID.randomUUID()}.jpg")
+    FileOutputStream(imageFile).use { it.write(bytes) }
+    return FileProvider.getUriForFile(
+        context,
+        "${context.packageName}.fileprovider",
+        imageFile
+    )
 }
